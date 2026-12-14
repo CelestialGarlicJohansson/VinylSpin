@@ -23,14 +23,18 @@ from shazamio import Shazam
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 
-APP_DATA_DIR = Path(os.getenv("APPDATA", Path.home())) / "VinylScrobbler"
+APP_DATA_DIR = Path(os.getenv("APPDATA", Path.home())) / "VinylSpin"
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+_LEGACY_DATA_DIR = Path(os.getenv("APPDATA", Path.home())) / "VinylScrobbler"
 for _fname in (".env", "collection_cache.json", "missing_from_discogs.json", "recent_scrobbles.json"):
-    _local_f = Path(_fname)
     _target_f = APP_DATA_DIR / _fname
-    if _local_f.exists() and not _target_f.exists():
-        shutil.copy2(_local_f, _target_f)
+    if not _target_f.exists():
+        for _src_dir in (Path("."), _LEGACY_DATA_DIR):
+            _candidate = _src_dir / _fname
+            if _candidate.exists():
+                shutil.copy2(_candidate, _target_f)
+                break
 
 ENV_PATH = APP_DATA_DIR / ".env"
 if not ENV_PATH.exists():
@@ -51,12 +55,12 @@ LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "").strip()
 LASTFM_API_SECRET = os.getenv("LASTFM_API_SECRET", "").strip()
 LASTFM_SESSION_KEY = os.getenv("LASTFM_SESSION_KEY", "").strip()
 
-LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "45"))
-RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "6"))
+LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "25"))
+RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "8"))
 INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
 SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "120"))
 
-USER_AGENT = f"VinylScrobbler/1.0 +{DISCOGS_USERNAME or 'user'}"
+USER_AGENT = f"VinylSpin/1.0 +{DISCOGS_USERNAME or 'user'}"
 
 
 def reload_config() -> None:
@@ -74,11 +78,11 @@ def reload_config() -> None:
     LASTFM_API_SECRET = os.getenv("LASTFM_API_SECRET", "").strip()
     LASTFM_SESSION_KEY = os.getenv("LASTFM_SESSION_KEY", "").strip()
 
-    LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "45"))
-    RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "6"))
+    LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "25"))
+    RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "8"))
     INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
     SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "120"))
-    USER_AGENT = f"VinylScrobbler/1.0 +{DISCOGS_USERNAME or 'user'}"
+    USER_AGENT = f"VinylSpin/1.0 +{DISCOGS_USERNAME or 'user'}"
 
 
 def normalize(text: str) -> str:
@@ -239,7 +243,7 @@ def get_input_devices() -> list[tuple[int, str]]:
     return result
 
 
-def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[str]:
+def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[dict[str, str]]:
     try:
         resp = requests.get(
             f"https://api.discogs.com/releases/{release_id}",
@@ -249,22 +253,35 @@ def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[str]:
         if resp.status_code != 200:
             return []
         tracklist = resp.json().get("tracklist", [])
-        tracks: list[str] = []
+        tracks: list[dict[str, str]] = []
         for item in tracklist:
-            title = normalize(item.get("title", ""))
-            if title:
-                tracks.append(title)
+            raw_title = item.get("title", "").strip()
+            norm = normalize(raw_title)
+            if norm:
+                tracks.append({"title": raw_title, "norm": norm})
             for sub in item.get("sub_tracks", []):
-                sub_title = normalize(sub.get("title", ""))
-                if sub_title:
-                    tracks.append(sub_title)
+                sub_raw = sub.get("title", "").strip()
+                sub_norm = normalize(sub_raw)
+                if sub_norm:
+                    tracks.append({"title": sub_raw, "norm": sub_norm})
         return tracks
     except Exception:
         return []
 
 
+def _extract_track_entries(tracks_field: list) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    for t in tracks_field or []:
+        if isinstance(t, dict) and t.get("norm"):
+            entries.append({"title": t.get("title", t["norm"]), "norm": t["norm"]})
+        elif isinstance(t, str) and normalize(t):
+            entries.append({"title": t, "norm": normalize(t)})
+    return entries
+
+
 def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None) -> list[dict]:
     existing_by_id: dict[int, dict] = {}
+    has_rich_tracks = True
     if CACHE_FILE.exists():
         try:
             with CACHE_FILE.open("r", encoding="utf-8") as f:
@@ -272,14 +289,20 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 for item in cached_data:
                     if isinstance(item.get("id"), int):
                         existing_by_id[item["id"]] = item
+                has_rich_tracks = all(
+                    isinstance(item.get("tracks"), list)
+                    and (not item.get("tracks") or isinstance(item["tracks"][0], dict))
+                    for item in cached_data
+                )
                 age_hours = (time.time() - CACHE_FILE.stat().st_mtime) / 3600
-                if not force and age_hours < 24 and all("tracks" in item for item in cached_data):
+                if not force and age_hours < 24 and has_rich_tracks:
                     log_fn(f"[Discogs] Loaded {len(cached_data)} cached releases.")
                     if progress_fn:
                         progress_fn(0, 0, "")
                     return cached_data
         except Exception:
             existing_by_id = {}
+            has_rich_tracks = False
 
     if not DISCOGS_TOKEN or not DISCOGS_USERNAME:
         log_fn("[Discogs] Open Settings to enter your Discogs username & token.")
@@ -321,7 +344,8 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 formats_list.append(", ".join(p for p in parts if p))
 
             prev = existing_by_id.get(rel_id, {})
-            tracks = prev.get("tracks") if isinstance(prev.get("tracks"), list) and prev.get("tracks") else None
+            prev_entries = _extract_track_entries(prev.get("tracks", [])) if has_rich_tracks else []
+            tracks = prev_entries if prev_entries else None
 
             releases.append(
                 {
@@ -401,7 +425,10 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
         matches = [
             r
             for r in artist_releases
-            if any(n_track == t or n_track in t or t in n_track for t in r.get("tracks", []))
+            if any(
+                n_track == entry["norm"] or n_track in entry["norm"] or entry["norm"] in n_track
+                for entry in _extract_track_entries(r.get("tracks", []))
+            )
         ]
 
     if matches:
@@ -409,6 +436,14 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
         match["clean_format_str"] = format_pressing_display(match["format_str"])
         if len(matches) > 1:
             match["clean_format_str"] += f" ({len(matches)} copies owned)"
+
+        matched_track_title = ""
+        if n_track:
+            for entry in _extract_track_entries(match.get("tracks", [])):
+                if n_track == entry["norm"] or n_track in entry["norm"] or entry["norm"] in n_track:
+                    matched_track_title = entry["title"]
+                    break
+        match["matched_track"] = matched_track_title
         return match
     return None
 
@@ -474,7 +509,7 @@ def submit_listenbrainz(artist: str, track: str, album: str, log_fn=print) -> bo
         return False
 
 
-def record_audio_snippet(device_index: int | None, seconds: int = 6, sample_rate: int = 44100) -> str:
+def record_audio_snippet(device_index: int | None, seconds: int = 8, sample_rate: int = 44100) -> str:
     recording = sd.rec(
         int(seconds * sample_rate),
         samplerate=sample_rate,
@@ -544,11 +579,12 @@ async def connect_discord_rpc(app_id: str, log_fn=print) -> AioPresence:
 class VinylScrobblerGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("VinylScrobbler — ListenBrainz, Discogs & Discord RPC")
-        self.root.geometry("760x560")
-        self.root.minsize(680, 480)
+        self.root.title("VinylSpin — Discogs, ListenBrainz, Last.fm & Discord RPC")
+        self.root.geometry("780x560")
+        self.root.minsize(700, 480)
 
         self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.sync_in_progress = False
         self.collection: list[dict] = []
@@ -569,7 +605,12 @@ class VinylScrobblerGUI:
         self.start_btn.pack(side="left", padx=(0, 6))
 
         self.stop_btn = ttk.Button(top_frame, text="Stop", command=self.stop_listening, state="disabled")
-        self.stop_btn.pack(side="left", padx=(0, 12))
+        self.stop_btn.pack(side="left", padx=(0, 6))
+
+        self.sample_now_btn = ttk.Button(
+            top_frame, text="Sample Now", command=self.trigger_sample_now, state="disabled"
+        )
+        self.sample_now_btn.pack(side="left", padx=(0, 12))
 
         self.sync_btn = ttk.Button(top_frame, text="Sync Discogs", command=self.force_sync_discogs)
         self.sync_btn.pack(side="left", padx=(0, 6))
@@ -918,8 +959,10 @@ class VinylScrobblerGUI:
         if self.worker_thread and self.worker_thread.is_alive():
             return
         self.stop_event.clear()
+        self.wake_event.clear()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
+        self.sample_now_btn.configure(state="normal")
         self.status_badge.configure(text="Listening")
 
         choice = self.device_combo.get()
@@ -934,8 +977,15 @@ class VinylScrobblerGUI:
 
     def stop_listening(self) -> None:
         self.stop_event.set()
+        self.wake_event.set()
         self.stop_btn.configure(state="disabled")
+        self.sample_now_btn.configure(state="disabled")
         self.status_badge.configure(text="Stopping...")
+
+    def trigger_sample_now(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive() and not self.stop_event.is_set():
+            self.log("[Audio] Manual sample requested...")
+            self.wake_event.set()
 
     async def _listen_loop(self, dev_idx: int | None) -> None:
         shazam = Shazam()
@@ -962,14 +1012,15 @@ class VinylScrobblerGUI:
                 ts_int = int(now)
 
                 if detected and detected["title"]:
-                    track_key = make_track_key(detected["artist"], detected["title"])
                     last_detected_ts = now
+                    match = match_collection(
+                        detected["artist"], detected["album"], detected["title"], self.collection
+                    )
+                    resolved_track = (match.get("matched_track") if match else "") or detected["title"]
+                    track_key = make_track_key(detected["artist"], resolved_track)
 
                     if track_key != last_track_key:
                         last_track_key = track_key
-                        match = match_collection(
-                            detected["artist"], detected["album"], detected["title"], self.collection
-                        )
 
                         if match:
                             pressing_info = match["clean_format_str"]
@@ -979,13 +1030,13 @@ class VinylScrobblerGUI:
                         else:
                             pressing_info = "Uncataloged Vinyl"
                             art_url = detected["cover"]
-                            album_display = detected["album"] or detected["title"]
+                            album_display = detected["album"] or resolved_track
                             discogs_status = "Not in Discogs (Logged)"
                             log_missing_record(
-                                detected["artist"], detected["album"], detected["title"], log_fn=self.log
+                                detected["artist"], detected["album"], resolved_track, log_fn=self.log
                             )
 
-                        server_line = f"{detected['artist']} - {detected['title']} - Vinyl"
+                        server_line = f"{detected['artist']} - {resolved_track} - Vinyl"
                         self.log(f"{server_line} | {pressing_info} | {discogs_status}")
                         self.root.after(
                             0,
@@ -1015,7 +1066,7 @@ class VinylScrobblerGUI:
                         in_cooldown, remaining = is_in_cooldown(track_key, SCROBBLE_COOLDOWN_SEC, now)
                         if in_cooldown:
                             self.log(
-                                f"[Cooldown] Skipping duplicate scrobble for '{detected['artist']} - {detected['title']}' ({remaining}s left)."
+                                f"[Cooldown] Skipping duplicate scrobble for '{detected['artist']} - {resolved_track}' ({remaining}s left)."
                             )
                         else:
                             lastfm_enabled = bool(LASTFM_API_KEY and LASTFM_API_SECRET and LASTFM_SESSION_KEY)
@@ -1023,13 +1074,13 @@ class VinylScrobblerGUI:
                                 await asyncio.to_thread(
                                     scrobble_lastfm,
                                     detected["artist"],
-                                    detected["title"],
+                                    resolved_track,
                                     album_display,
                                     ts_int,
                                     self.log,
                                 )
                             submitted_lb = await asyncio.to_thread(
-                                submit_listenbrainz, detected["artist"], detected["title"], album_display, self.log
+                                submit_listenbrainz, detected["artist"], resolved_track, album_display, self.log
                             )
                             if submitted_lb or lastfm_enabled:
                                 record_scrobble_timestamp(track_key, now)
@@ -1040,8 +1091,9 @@ class VinylScrobblerGUI:
                         last_track_key = ""
                         self.log("[Discord] Cleared presence due to inactivity.")
 
+                self.wake_event.clear()
                 for _ in range(LISTEN_INTERVAL_SEC):
-                    if self.stop_event.is_set():
+                    if self.stop_event.is_set() or self.wake_event.is_set():
                         break
                     await asyncio.sleep(1)
 
@@ -1060,6 +1112,7 @@ class VinylScrobblerGUI:
                 lambda: (
                     self.start_btn.configure(state="normal"),
                     self.stop_btn.configure(state="disabled"),
+                    self.sample_now_btn.configure(state="disabled"),
                     self.status_badge.configure(text="Idle"),
                 ),
             )
@@ -1069,6 +1122,7 @@ class VinylScrobblerGUI:
 
     def _on_close(self) -> None:
         self.stop_event.set()
+        self.wake_event.set()
         self.root.destroy()
 
 
