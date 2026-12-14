@@ -31,12 +31,13 @@ If you have a large record collection, you don't want to pull up Discogs every t
 
 ---
 
-## Running From Source (Python)
-
-```bash
+Running From Source (Python)
 pip install requests sounddevice python-dotenv pypresence scipy shazamio
 python vinyl_gui.py
 
-## Support the Project
-If **VinylSpin** saves you time tracking and cataloging your record collection, you can support future updates here:  
-**[Buy Me a Coffee](https://buymeacoffee.com/CelestialGarlic)**
+Support the Project
+If VinylSpin saves you time tracking and cataloging your record collection, you can support future updates here:
+
+Buy Me a Coffee
+
+Put three backticks on the line right above pip install and three backticks on the line right below python vinyl_gui.py in your GitHub README.md editor, leaving a blank line before ## Support the Project.
