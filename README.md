@@ -36,3 +36,7 @@ If you have a large record collection, you don't want to pull up Discogs every t
 ```bash
 pip install requests sounddevice python-dotenv pypresence scipy shazamio
 python vinyl_gui.py
+
+## Support the Project
+If **VinylSpin** saves you time tracking and cataloging your record collection, you can support future updates here:  
+**[Buy Me a Coffee](https://buymeacoffee.com/CelestialGarlic)**
