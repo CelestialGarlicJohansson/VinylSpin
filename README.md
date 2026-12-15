@@ -19,3 +19,6 @@ VinylSpin listens to your turntable in real time, cross-references your personal
 - **Local Acoustic Fingerprint Learning:** Automatically extracts a 24-band log-frequency signature (`local_fingerprints.json`) on confirmed spins and falls back to cosine similarity matching (`>= 0.92`) if online lookup misses.
 - **Quiet-Passage Line-In Sensitivity:** Captures configurable audio snippets (`RECORD_SECONDS`) via `sounddevice` with peak normalization and a tuned silence threshold (`SILENCE_RMS_THRESHOLD = 0.0025`, ~`-52.0 dBFS`) that preserves quiet intros, bridges, and dynamic vinyl passages while skipping dead air between sides.
 - **2-Hit Artist-Change Guard:** Prevents false artist jumps on noisy transitions or surface pops by requiring a second confirmation sample whenever an uncataloged artist shift occurs.
+
+### Feedback & Support
+- Have questions, bug reports, or feature ideas? Feel free to DM **`garlicjohansson`** on Discord or open an issue on GitHub.
