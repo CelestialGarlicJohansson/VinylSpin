@@ -25,6 +25,8 @@ from shazamio import Shazam
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 SILENCE_RMS_THRESHOLD = 0.0025  # ~ -52.0 dBFS; preserves quiet line-in passages while skipping dead air
+SILENCE_SLEEP_SECONDS = 2.0  # Fast wake-up poll when needle is up / silent
+WAKE_PROBE_SECONDS = 0.6     # Quick RMS probe before full capture
 LOCAL_FP_SIMILARITY_THRESHOLD = 0.92
 MAX_LOCAL_FINGERPRINTS = 600
 
@@ -67,7 +69,7 @@ LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "").strip()
 LASTFM_API_SECRET = os.getenv("LASTFM_API_SECRET", "").strip()
 LASTFM_SESSION_KEY = os.getenv("LASTFM_SESSION_KEY", "").strip()
 
-LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "25"))
+LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "15"))
 RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
 INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
 SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
@@ -92,7 +94,7 @@ def reload_config() -> None:
     LASTFM_API_SECRET = os.getenv("LASTFM_API_SECRET", "").strip()
     LASTFM_SESSION_KEY = os.getenv("LASTFM_SESSION_KEY", "").strip()
 
-    LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "25"))
+    LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "15"))
     RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
     INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
     SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
