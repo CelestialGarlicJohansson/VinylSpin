@@ -1,9 +1,8 @@
-﻿.venv/
+.venv/
 .venv-1/
 __pycache__/
 build/
 dist/
-*.spec
 .env
 collection_cache.json
 missing_from_discogs.json

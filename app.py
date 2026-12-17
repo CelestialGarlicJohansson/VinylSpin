@@ -1,6 +1,7 @@
 """VinylSpin desktop app: the ``ui/`` pywebview front end on top of the headless engine."""
 from __future__ import annotations
 
+import ctypes
 import sys
 from pathlib import Path
 
@@ -15,6 +16,18 @@ def ui_dir() -> Path:
     return base / "ui"
 
 
+def _dark_titlebar(window) -> None:
+    """Switch the native Windows title bar to dark mode (no-op on non-Windows)."""
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = window.native.Handle.ToInt32()
+        dark = ctypes.c_int(1)  # DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 2004+)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+    except Exception:
+        pass  # Never let a title bar tweak crash the app
+
+
 def main() -> None:
     api = VinylApi()
     window = webview.create_window(
@@ -26,6 +39,7 @@ def main() -> None:
         min_size=(960, 600),
     )
     api._attach(window)
+    window.events.shown += lambda: _dark_titlebar(window)
     webview.start()
 
 

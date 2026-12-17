@@ -15,8 +15,8 @@ VinylSpin listens to your turntable in real time, cross-references your personal
 - **Discord Rich Presence:** Broadcasts `Listening to <Artist - Track - Vinyl>` to your Discord profile complete with pressing details, album hover text, and cover artwork.
 
 ### Recognition Safeguards & Under-the-Hood Tuning
-- **Collapsible LP Tracklist Rescue (Side A–D+):** When a record matches your Discogs library, a compact **Show LP Tracklist** toggle reveals buttons grouped by **Side A / Side B / Side C / Side D** (and beyond for multi-LP sets) for 1-click manual scrobbling and Discord RPC updates on experimental, bootleg, or instrumental tracks.
-- **Local Acoustic Fingerprint Learning:** Automatically extracts a 24-band log-frequency signature (`local_fingerprints.json`) on confirmed spins and falls back to cosine similarity matching (`>= 0.92`) if online lookup misses.
+- **Record Tracklist by Side (A–D+):** When a record matches your Discogs library, the tracklist is grouped into **Side A / Side B / Side C / Side D** tabs (more for multi-LP sets). The tab follows the side that is spinning, and clicking any track gives a 1-click manual scrobble and Discord RPC update for experimental, bootleg, or instrumental tracks.
+- **Local Acoustic Fingerprint Learning:** Automatically extracts a 24-band log-frequency signature (`local_fingerprints.json`) on confirmed spins and falls back to a mean-centered cosine similarity match (threshold `0.80`, with a margin over the second-best track) if online lookup misses.
 - **Quiet-Passage Line-In Sensitivity:** Captures configurable audio snippets (`RECORD_SECONDS`) via `sounddevice` with peak normalization and a tuned silence threshold (`SILENCE_RMS_THRESHOLD = 0.0025`, ~`-52.0 dBFS`) that preserves quiet intros, bridges, and dynamic vinyl passages while skipping dead air between sides.
 - **2-Hit Artist-Change Guard:** Prevents false artist jumps on noisy transitions or surface pops by requiring a second confirmation sample whenever an uncataloged artist shift occurs.
 

@@ -981,6 +981,31 @@ dialog.modal::backdrop {
   display: none;
 }
 
+/* Slim, theme-matched scrollbars for the status log and the page (WebView2/Chromium). */
+.logpanel::-webkit-scrollbar,
+html::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.logpanel::-webkit-scrollbar-track,
+html::-webkit-scrollbar-track,
+.logpanel::-webkit-scrollbar-corner,
+html::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.logpanel::-webkit-scrollbar-thumb,
+html::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+.logpanel::-webkit-scrollbar-thumb:hover,
+html::-webkit-scrollbar-thumb:hover {
+  background: var(--text-dim);
+}
+
 .logline {
   display: flex;
   gap: var(--sp-3);

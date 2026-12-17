@@ -482,10 +482,10 @@ def format_pressing_display(raw_format: str) -> str:
     skip_tags = {"Album", "Reissue", "Repress", "Stereo", "Single Sided"}
     clean_parts = [
         p.strip()
-        for p in re.split(r"[,â€¢]", raw_format)
+        for p in re.split(r"[,\u2022]", raw_format)
         if p.strip() and p.strip() not in skip_tags
     ]
-    return " â€¢ ".join(clean_parts) or "Vinyl"
+    return " \u2022 ".join(clean_parts) or "Vinyl"
 
 
 def lastfm_sign(params: dict[str, str], secret: str) -> str:
@@ -622,7 +622,7 @@ def _infer_side_label(pos_raw: str, index_zero_based: int, total_tracks: int, fo
     1. Explicit position code (see `_parse_explicit_side`) always wins.
     2. Blank / digits-only position inherits `previous_side` when the caller has one
        (callers should only pass a side that came from an explicit position).
-    3. Otherwise balanced fallback: 2 sides per vinyl disc, disc count from the `NÃ—` prefix in
+    3. Otherwise balanced fallback: 2 sides per vinyl disc, disc count from the `N\u00d7` prefix in
        `format_str` (none = 1). A single LP is never split into more than 2 sides.
     """
     explicit = _parse_explicit_side(pos_raw)
@@ -773,7 +773,7 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 qty = fmt.get("qty", "1")
                 name = fmt.get("name", "")
                 descs = fmt.get("descriptions", [])
-                prefix = f"{qty}Ã—" if str(qty) != "1" else ""
+                prefix = f"{qty}\u00d7" if str(qty) != "1" else ""
                 parts = [f"{prefix}{name}"] + descs
                 formats_list.append(", ".join(p for p in parts if p))
 
@@ -791,7 +791,7 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 "norm_title": normalize(info.get("title", "")),
                 "norm_artist": normalize(artists),
                 "year": info.get("year"),
-                "format_str": " â€¢ ".join(formats_list) or "Vinyl",
+                "format_str": " \u2022 ".join(formats_list) or "Vinyl",
                 "cover_image": info.get("cover_image", ""),
                 "tracks": tracks,
                 "_stale_tracks": stale_fallback,
@@ -1138,7 +1138,7 @@ def record_audio_snippet(
 
     rms, rms_db, peak_db = compute_audio_metrics(recording)
     if rms < SILENCE_RMS_THRESHOLD:
-        log_fn(f"[Audio] Too quiet / silent (RMS {rms_db:.1f} dB, peak {peak_db:.1f} dB) â€” skipping lookup.")
+        log_fn(f"[Audio] Too quiet / silent (RMS {rms_db:.1f} dB, peak {peak_db:.1f} dB) \u2014 skipping lookup.")
         return None, [], rms_db, peak_db
 
     normalized = normalize_for_recognition(recording, target_peak=0.85)

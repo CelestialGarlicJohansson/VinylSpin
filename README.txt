@@ -2,8 +2,8 @@
 =============================
 
 1. EXTRACT THE ENTIRE FOLDER
-   Extract all files from the zip into a folder (for example, Desktop\VinylSpin).
-   Keep VinylSpin.exe inside the same folder alongside the _internal folder.
+   Extract the zip into a folder (for example, Desktop\VinylSpin). VinylSpin.exe is
+   a single self-contained file, so you can run it from that folder or move it anywhere.
 
 2. FIRST-LAUNCH WINDOWS SMARTSCREEN PROMPT
    Because this app is independently published without a commercial code-signing
@@ -25,6 +25,12 @@
 5. AUDIO INPUT
    Select your microphone or turntable line-in under "Audio Input", then click
    "Start Listening".
+
+6. WEBVIEW2 RUNTIME (IF THE WINDOW DOES NOT OPEN)
+   VinylSpin shows its interface with the Microsoft Edge WebView2 runtime. Windows 10
+   and 11 normally include it. If the window fails to open, install the "Evergreen
+   Bootstrapper" from https://developer.microsoft.com/microsoft-edge/webview2/ and
+   start VinylSpin again.
 
 Support & Updates:
 https://buymeacoffee.com/CelestialGarlic
