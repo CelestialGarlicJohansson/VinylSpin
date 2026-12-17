@@ -1,0 +1,33 @@
+﻿VinylSpin - Quick Start Guide
+=============================
+
+1. EXTRACT THE ENTIRE FOLDER
+   Extract all files from the zip into a folder (for example, Desktop\VinylSpin).
+   Keep VinylSpin.exe inside the same folder alongside the _internal folder.
+
+2. FIRST-LAUNCH WINDOWS SMARTSCREEN PROMPT
+   Because this app is independently published without a commercial code-signing
+   certificate, Windows Defender SmartScreen may show a warning on first launch.
+   Click "More info" -> "Run anyway" to start VinylSpin.
+
+3. CONNECT YOUR ACCOUNTS
+   Click "Settings" in the top bar to enter:
+   - Discogs Username & Personal Access Token (for pressing details & collection matching)
+   - ListenBrainz User Token (for automatic play logging)
+   - Optional - Last.fm API Key, API Secret, & Session Key: If you already hold
+     your own Last.fm developer credentials, enter all three fields to scrobble
+     directly to Last.fm alongside ListenBrainz. Otherwise, leave them blank.
+
+4. DISCORD RICH PRESENCE
+   Keep Discord open on the same Windows user account (not running as Administrator)
+   so VinylSpin can connect to Discord RPC automatically.
+
+5. AUDIO INPUT
+   Select your microphone or turntable line-in under "Audio Input", then click
+   "Start Listening".
+
+Support & Updates:
+https://buymeacoffee.com/CelestialGarlic
+
+Feedback & Support
+Questions, bug reports, or feature ideas? DM garlicjohansson on Discord or open an issue on GitHub.

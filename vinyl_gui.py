@@ -29,6 +29,7 @@ SILENCE_SLEEP_SECONDS = 2.0  # Fast wake-up poll when needle is up / silent
 WAKE_PROBE_SECONDS = 0.6     # Quick RMS probe before full capture
 LOCAL_FP_SIMILARITY_THRESHOLD = 0.92
 MAX_LOCAL_FINGERPRINTS = 600
+TRACKS_SCHEMA_VERSION = 2  # Bump to force an automatic tracklist refetch (v2 = stores Discogs `position` codes)
 
 APP_DATA_DIR = Path(os.getenv("APPDATA", Path.home())) / "VinylSpin"
 APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -436,101 +437,158 @@ def normalize_for_recognition(samples: np.ndarray, target_peak: float = 0.85) ->
     return arr
 
 
-def _infer_side_label(pos_raw: str, index_zero_based: int, total_tracks: int, format_str: str = "") -> str:
+_DISC_POSITION_RE = re.compile(r"^(?:CD|DISC)[\s\-]*(\d*)")
+_SIDE_POSITION_RE = re.compile(r"^([A-Z]{1,3})(?=\d|$|[\s.\-/])")
+_VINYL_DISC_COUNT_RE = re.compile(r"(\d+)\s*[\u00d7X]\s*(?:VINYL|LP)")
+
+
+def _parse_explicit_side(pos_raw: str) -> str | None:
+    """Return the side/disc label encoded in a Discogs position code, or None if it has none.
+
+    CD/DISC is checked BEFORE the side-letter regex:
+      `CD1-1`/`DISC 2` -> Disc N, `A1`/`A`/`A1a`/`A1.1` -> Side A, `AA1` -> Side AA.
+    Blank, digits-only (`3`) and unrecognised codes return None.
+    """
     pos = (pos_raw or "").strip().upper()
-    m = re.match(r"^([A-Z])\d+", pos)
-    if m:
-        return f"Side {m.group(1)}"
-    if pos.startswith("CD") or pos.startswith("DISC"):
-        disc_m = re.match(r"^(?:CD|DISC)\s*(\d+)", pos)
-        return f"Disc {disc_m.group(1)}" if disc_m else "Disc"
+    if not pos:
+        return None
+    disc_m = _DISC_POSITION_RE.match(pos)
+    if disc_m:
+        return f"Disc {int(disc_m.group(1))}" if disc_m.group(1) else "Disc"
+    side_m = _SIDE_POSITION_RE.match(pos)
+    if side_m:
+        return f"Side {side_m.group(1)}"
+    return None
 
-    sides_count = 2
-    fmt_upper = (format_str or "").upper()
-    lp_match = re.search(r"(\d+)\s*[×X]\s*(?:VINYL|LP)", fmt_upper)
+
+def _infer_side_label(pos_raw: str, index_zero_based: int, total_tracks: int, format_str: str = "",
+                      previous_side: str | None = None) -> str:
+    """Infer the side label for one track.
+
+    1. Explicit position code (see `_parse_explicit_side`) always wins.
+    2. Blank / digits-only position inherits `previous_side` when the caller has one
+       (callers should only pass a side that came from an explicit position).
+    3. Otherwise balanced fallback: 2 sides per vinyl disc, disc count from the `N×` prefix in
+       `format_str` (none = 1). A single LP is never split into more than 2 sides.
+    """
+    explicit = _parse_explicit_side(pos_raw)
+    if explicit:
+        return explicit
+    if previous_side:
+        return previous_side
+
+    disc_count = 1
+    lp_match = _VINYL_DISC_COUNT_RE.search((format_str or "").upper())
     if lp_match:
-        sides_count = max(2, int(lp_match.group(1)) * 2)
-    elif total_tracks >= 9:
-        sides_count = 4
+        disc_count = max(1, int(lp_match.group(1)))
 
-    side_idx = min(sides_count - 1, (index_zero_based * sides_count) // max(1, total_tracks))
+    total = max(1, total_tracks)
+    sides_count = max(1, min(disc_count * 2, total, 26))
+    idx = min(max(0, index_zero_based), total - 1)
+    side_idx = min(sides_count - 1, (idx * sides_count) // total)
     return f"Side {chr(ord('A') + side_idx)}"
 
 
-def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[dict[str, str]]:
+def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[dict[str, str]] | None:
+    """Fetch a release tracklist from Discogs.
+
+    Returns a list of {"title", "norm", "position"} dicts, [] if the release is gone (404)
+    or has no usable tracks, or None on a transient failure so the caller can retry later.
+    Discogs `heading` rows are skipped; `index` parents are skipped when they have sub_tracks.
+    Tracks whose normalized title is empty are kept (for the UI) with norm == "".
+    """
     try:
         resp = requests.get(
             f"https://api.discogs.com/releases/{release_id}",
             headers=headers,
             timeout=15,
         )
-        if resp.status_code != 200:
+        if resp.status_code == 404:
             return []
-        tracklist = resp.json().get("tracklist", [])
+        if resp.status_code != 200:
+            return None
+        tracklist = resp.json().get("tracklist") or []
         tracks: list[dict[str, str]] = []
         for item in tracklist:
-            raw_title = item.get("title", "").strip()
-            raw_pos = item.get("position", "").strip()
-            norm = normalize(raw_title)
-            if norm:
-                tracks.append({"title": raw_title, "norm": norm, "position": raw_pos})
-            for sub_idx, sub in enumerate(item.get("sub_tracks", []), start=1):
-                sub_raw = sub.get("title", "").strip()
-                sub_pos = (sub.get("position") or f"{raw_pos}.{sub_idx}").strip()
-                sub_norm = normalize(sub_raw)
-                if sub_norm:
-                    tracks.append({"title": sub_raw, "norm": sub_norm, "position": sub_pos})
+            item_type = (item.get("type_") or "track").strip().lower()
+            if item_type == "heading":
+                continue
+            raw_title = (item.get("title") or "").strip()
+            raw_pos = (item.get("position") or "").strip()
+            sub_tracks = item.get("sub_tracks") or []
+
+            if raw_title and not (item_type == "index" and sub_tracks):
+                tracks.append({"title": raw_title, "norm": normalize(raw_title), "position": raw_pos})
+
+            for sub_idx, sub in enumerate(sub_tracks, start=1):
+                if (sub.get("type_") or "track").strip().lower() == "heading":
+                    continue
+                sub_raw = (sub.get("title") or "").strip()
+                if not sub_raw:
+                    continue
+                sub_pos = (sub.get("position") or (f"{raw_pos}.{sub_idx}" if raw_pos else "")).strip()
+                tracks.append({"title": sub_raw, "norm": normalize(sub_raw), "position": sub_pos})
         return tracks
     except Exception:
-        return []
+        return None
 
 
-def _extract_track_entries(tracks_field: list) -> list[dict[str, str]]:
+def _extract_track_entries(tracks_field: list, matchable_only: bool = False) -> list[dict[str, str]]:
+    """Normalize cached track entries. Set matchable_only=True to drop entries with an empty norm."""
     entries: list[dict[str, str]] = []
     for t in tracks_field or []:
-        if isinstance(t, dict) and t.get("norm"):
-            entries.append(
-                {
-                    "title": t.get("title", t["norm"]),
-                    "norm": t["norm"],
-                    "position": t.get("position", ""),
-                }
-            )
-        elif isinstance(t, str) and normalize(t):
-            entries.append({"title": t, "norm": normalize(t), "position": ""})
+        if isinstance(t, dict):
+            title = (t.get("title") or "").strip()
+            norm = t.get("norm") or normalize(title)
+            position = t.get("position") or ""
+        elif isinstance(t, str):
+            title = t.strip()
+            norm = normalize(title)
+            position = ""
+        else:
+            continue
+        if not title:
+            continue
+        if matchable_only and not norm:
+            continue
+        entries.append({"title": title, "norm": norm, "position": position})
     return entries
+
+
+def _has_current_tracks(release: dict) -> bool:
+    return release.get("tracks_schema") == TRACKS_SCHEMA_VERSION and isinstance(release.get("tracks"), list)
 
 
 def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None) -> list[dict]:
     existing_by_id: dict[int, dict] = {}
-    has_rich_tracks = True
+    cached_data: list[dict] = []
     if CACHE_FILE.exists():
         try:
             with CACHE_FILE.open("r", encoding="utf-8") as f:
-                cached_data = json.load(f)
-                for item in cached_data:
-                    if isinstance(item.get("id"), int):
-                        existing_by_id[item["id"]] = item
-                has_rich_tracks = all(
-                    isinstance(item.get("tracks"), list)
-                    and (not item.get("tracks") or isinstance(item["tracks"][0], dict))
-                    for item in cached_data
-                )
-                age_hours = (time.time() - CACHE_FILE.stat().st_mtime) / 3600
-                if not force and age_hours < 24 and has_rich_tracks:
-                    log_fn(f"[Discogs] Loaded {len(cached_data)} cached releases.")
-                    if progress_fn:
-                        progress_fn(0, 0, "")
-                    return cached_data
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                cached_data = [item for item in loaded if isinstance(item, dict)]
+            for item in cached_data:
+                if isinstance(item.get("id"), int):
+                    existing_by_id[item["id"]] = item
+            stale_count = sum(1 for item in cached_data if not _has_current_tracks(item))
+            age_hours = (time.time() - CACHE_FILE.stat().st_mtime) / 3600
+            if not force and age_hours < 24 and cached_data and stale_count == 0:
+                log_fn(f"[Discogs] Loaded {len(cached_data)} cached releases.")
+                if progress_fn:
+                    progress_fn(0, 0, "")
+                return cached_data
+            if stale_count:
+                log_fn(f"[Discogs] {stale_count} cached releases need a tracklist refresh (schema v{TRACKS_SCHEMA_VERSION}).")
         except Exception:
             existing_by_id = {}
-            has_rich_tracks = False
+            cached_data = []
 
     if not DISCOGS_TOKEN or not DISCOGS_USERNAME:
         log_fn("[Discogs] Open Settings to enter your Discogs username & token.")
         if progress_fn:
             progress_fn(0, 0, "")
-        return []
+        return cached_data
 
     log_fn(f"[Discogs] Syncing collection & tracklists for {DISCOGS_USERNAME}...")
     if progress_fn:
@@ -566,22 +624,27 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 formats_list.append(", ".join(p for p in parts if p))
 
             prev = existing_by_id.get(rel_id, {})
-            prev_entries = _extract_track_entries(prev.get("tracks", [])) if has_rich_tracks else []
-            tracks = prev_entries if prev_entries else None
+            prev_current = _has_current_tracks(prev)
+            # Current-schema tracklists are reused as-is; stale ones are kept only as a fallback
+            # (unstamped) in case the refetch below fails, and are refetched on every sync until stamped.
+            tracks = _extract_track_entries(prev.get("tracks")) if prev_current else None
+            stale_fallback = [] if prev_current else _extract_track_entries(prev.get("tracks"))
 
-            releases.append(
-                {
-                    "id": rel_id,
-                    "title": info.get("title", ""),
-                    "artist": artists,
-                    "norm_title": normalize(info.get("title", "")),
-                    "norm_artist": normalize(artists),
-                    "year": info.get("year"),
-                    "format_str": " • ".join(formats_list) or "Vinyl",
-                    "cover_image": info.get("cover_image", ""),
-                    "tracks": tracks,
-                }
-            )
+            release_entry = {
+                "id": rel_id,
+                "title": info.get("title", ""),
+                "artist": artists,
+                "norm_title": normalize(info.get("title", "")),
+                "norm_artist": normalize(artists),
+                "year": info.get("year"),
+                "format_str": " • ".join(formats_list) or "Vinyl",
+                "cover_image": info.get("cover_image", ""),
+                "tracks": tracks,
+                "_stale_tracks": stale_fallback,
+            }
+            if prev_current:
+                release_entry["tracks_schema"] = TRACKS_SCHEMA_VERSION
+            releases.append(release_entry)
 
         pagination = payload.get("pagination", {})
         total_pages = pagination.get("pages", 1)
@@ -594,12 +657,18 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
 
     missing_tracklists = [r for r in releases if r["tracks"] is None and isinstance(r["id"], int)]
     total_missing = len(missing_tracklists)
+    failed_fetches = 0
     if total_missing > 0:
         log_fn(f"[Discogs] Indexing tracklists for {total_missing} releases (one-time)...")
         if progress_fn:
             progress_fn(0, total_missing, f"Indexing tracklists: 0 / {total_missing} releases...")
         for idx, rel in enumerate(missing_tracklists, start=1):
-            rel["tracks"] = fetch_release_tracks(rel["id"], headers)
+            fetched = fetch_release_tracks(rel["id"], headers)
+            if fetched is None:
+                failed_fetches += 1  # Transient failure: keep stale tracks, leave unstamped so it retries next sync.
+            else:
+                rel["tracks"] = fetched
+                rel["tracks_schema"] = TRACKS_SCHEMA_VERSION
             if progress_fn:
                 progress_fn(
                     idx,
@@ -611,14 +680,21 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
             time.sleep(1.05)
 
     for rel in releases:
+        stale_tracks = rel.pop("_stale_tracks", [])
         if rel["tracks"] is None:
-            rel["tracks"] = []
+            rel["tracks"] = stale_tracks
+            if not isinstance(rel["id"], int):
+                rel["tracks_schema"] = TRACKS_SCHEMA_VERSION  # Nothing to fetch; don't re-sync on every launch.
 
-    with CACHE_FILE.open("w", encoding="utf-8") as f:
+    tmp_cache = CACHE_FILE.with_suffix(".json.tmp")
+    with tmp_cache.open("w", encoding="utf-8") as f:
         json.dump(releases, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_cache, CACHE_FILE)
 
     if progress_fn:
         progress_fn(0, 0, "")
+    if failed_fetches:
+        log_fn(f"[Discogs] {failed_fetches} tracklist fetches failed; they will be retried on the next sync.")
     log_fn(f"[Discogs] Cached {len(releases)} releases with tracklists.")
     return releases
 
@@ -640,7 +716,8 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
         matches = [
             r
             for r in artist_releases
-            if n_album == r["norm_title"] or n_album in r["norm_title"] or r["norm_title"] in n_album
+            if r["norm_title"]
+            and (n_album == r["norm_title"] or n_album in r["norm_title"] or r["norm_title"] in n_album)
         ]
 
     if not matches and n_track:
@@ -649,7 +726,7 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
             for r in artist_releases
             if any(
                 n_track == entry["norm"] or n_track in entry["norm"] or entry["norm"] in n_track
-                for entry in _extract_track_entries(r.get("tracks", []))
+                for entry in _extract_track_entries(r.get("tracks", []), matchable_only=True)
             )
         ]
 
@@ -661,7 +738,7 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
 
         matched_track_title = ""
         if n_track:
-            for entry in _extract_track_entries(match.get("tracks", [])):
+            for entry in _extract_track_entries(match.get("tracks", []), matchable_only=True):
                 if n_track == entry["norm"] or n_track in entry["norm"] or entry["norm"] in n_track:
                     matched_track_title = entry["title"]
                     break
@@ -975,11 +1052,14 @@ class VinylScrobblerGUI:
             fmt_str = match.get("format_str", "")
             grouped: dict[str, list[tuple[str, str]]] = {}
             total_t = len(raw_tracks)
+            previous_side: str | None = None
             for idx, entry in enumerate(raw_tracks):
                 title = entry["title"].strip()
                 if not title:
                     continue
-                side_label = _infer_side_label(entry.get("position", ""), idx, total_t, fmt_str)
+                side_label = _infer_side_label(entry.get("position", ""), idx, total_t, fmt_str, previous_side)
+                if _parse_explicit_side(entry.get("position", "")):
+                    previous_side = side_label  # Only explicit positions seed inheritance for blank/digits-only rows.
                 pos_label = entry.get("position", "").strip() or str(idx + 1)
                 grouped.setdefault(side_label, []).append((pos_label, title))
 

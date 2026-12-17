@@ -1,0 +1,17 @@
+# Persistent Memory & Obsidian Sync Protocol
+
+## Memory Location
+- Project memory lives in: `G:\My Drive\ObsidianVault\Vault\Projects\VinylSpin`
+  - `00_Project_Context.md` — Core architecture, hardware setup, and domain rules
+  - `01_Current_State.md` — Live status, active bugs, and immediate next task
+  - `02_Prompt_Log.md` — Brief history of prompts, models used, and outcomes
+  - `03_Plan_and_Tasks.md` — Active checklist of tasks
+
+## Workflow Rules
+1. **Read State First:** Before modifying any code, read `01_Current_State.md` and `03_Plan_and_Tasks.md`. Read `00_Project_Context.md` if you need architectural or Discogs rules.
+2. **Keep Context Lean:** Only read the specific source files needed for the current task so local models stay well within their context limit.
+3. **Update Memory on Completion:** After finishing a task or meaningful code change:
+   - Update `01_Current_State.md` with what now works, any remaining issues, and the next task.
+   - Check off completed items (`- [x]`) in `03_Plan_and_Tasks.md`.
+   - Append a 1–2 line entry to `02_Prompt_Log.md` formatted as: `N. **[YYYY-MM-DD | Model Name]** — Short summary of prompt and changes made.`
+4. **Never run recursive searches inside .venv or .venv-1
