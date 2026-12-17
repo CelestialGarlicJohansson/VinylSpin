@@ -1,9 +1,9 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en" data-skin="midnight-cobalt">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VinylSpin — UI Preview</title>
+  <title>VinylSpin</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -28,7 +28,8 @@
           </select>
         </label>
         <button type="button" class="btn" id="btnSettings" aria-haspopup="dialog"><span aria-hidden="true">&#9881;</span> Settings</button>
-        <a class="btn btn-coffee" id="btnCoffee" href="https://buymeacoffee.com/CelestialGarlic" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">&#9749;</span> Buy Me a Coffee</a>
+        <a class="btn btn-coffee" id="btnCoffee" href="#"><span aria-hidden="true">&#9749;</span> Buy Me a Coffee</a>
+        <span class="sync-line tnum" id="syncLine" hidden></span>
         <span class="listen-pill is-idle" id="listenPill" role="status"><span class="dot"></span><span id="listenText">Idle</span></span>
       </div>
     </header>
@@ -38,16 +39,7 @@
       <div class="card audio-card">
         <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
         <div class="audio-row">
-          <select id="inputSelect" class="select">
-            <optgroup label="Line-In">
-              <option value="line-uca202" selected>[2] Line In (Behringer UCA202) (MME, 2ch)</option>
-              <option value="line-onboard">[4] Line In (Realtek Audio) (MME, 2ch)</option>
-            </optgroup>
-            <optgroup label="Microphone">
-              <option value="mic-array">[1] Microphone Array (Realtek Audio) (MME, 2ch)</option>
-              <option value="mic-usb">[3] Microphone (USB Audio Device) (MME, 1ch)</option>
-            </optgroup>
-          </select>
+          <select id="inputSelect" class="select" aria-label="Audio input"></select>
           <button type="button" class="btn btn-sm" id="btnRefresh">Refresh</button>
         </div>
       </div>
@@ -61,14 +53,14 @@
     <!-- Main: art column + info column -->
     <main class="main">
       <aside class="card art-card" aria-label="Album art">
-        <canvas id="art" class="art-canvas" width="480" height="480" role="img" aria-label="Album art"></canvas>
-        <a class="discogs-link" id="discogsLink" href="#" target="_blank" rel="noopener noreferrer">
+        <img id="art" class="art-canvas" alt="Album art" width="480" height="480">
+        <a class="discogs-link" id="discogsLink" href="#" hidden>
           <span aria-hidden="true">&#8599;</span>
           <span id="discogsText">View release on Discogs</span>
         </a>
         <ul class="meta-list">
-          <li><span aria-hidden="true">&#9673;</span> <span id="metaFormat">LP 33&#8531; RPM</span></li>
-          <li><span aria-hidden="true">&#8776;</span> <span id="metaMatch">Match confidence: 99%</span></li>
+          <li><span aria-hidden="true">&#9673;</span> <span id="metaFormat">&mdash;</span></li>
+          <li><span aria-hidden="true">&#8776;</span> <span id="metaMatch">Source: &mdash;</span></li>
         </ul>
       </aside>
 
@@ -99,12 +91,7 @@
             </span>
           </div>
           <div class="tracklist-body">
-            <div class="tabs" role="tablist" aria-label="Record side (follows the spinning track automatically)">
-              <button type="button" class="tab" role="tab" id="tabA" data-side="A" aria-controls="trackPanel">Side A</button>
-              <button type="button" class="tab" role="tab" id="tabB" data-side="B" aria-controls="trackPanel">Side B</button>
-              <button type="button" class="tab" role="tab" id="tabC" data-side="C" aria-controls="trackPanel">Side C</button>
-              <button type="button" class="tab" role="tab" id="tabD" data-side="D" aria-controls="trackPanel">Side D</button>
-            </div>
+            <div class="tabs" id="tabs" role="tablist" aria-label="Record side (follows the spinning track automatically)"></div>
             <div class="track-well" id="trackPanel" role="tabpanel">
               <div class="track-scroll">
                 <table class="tracks">
@@ -112,7 +99,6 @@
                     <tr>
                       <th class="col-num">#</th>
                       <th>Title</th>
-                      <th class="col-dur">Duration</th>
                       <th class="col-status">Status</th>
                     </tr>
                   </thead>
@@ -147,7 +133,7 @@
       <button type="button" class="btn btn-sm" id="missingClose" aria-label="Close dialog">&times;</button>
     </div>
     <div class="modal-body">
-      <p class="modal-note">Scrobbled or detected records that are not in your Discogs collection. (Sample data)</p>
+      <p class="modal-note">Records heard that are not in your Discogs collection.</p>
       <div class="modal-list" id="missingList" role="listbox" aria-label="Missing records"></div>
       <div class="modal-actions">
         <button type="button" class="btn" id="missingSearch">Search Discogs</button>
@@ -158,42 +144,51 @@
     </div>
   </dialog>
 
-  <!-- Settings modal (preview only: nothing is stored or sent) -->
+  <!-- Settings modal -->
   <dialog class="modal" id="settingsDlg" aria-labelledby="settingsTitle">
     <div class="card-head caps">
       <span id="settingsTitle">Settings</span>
       <button type="button" class="btn btn-sm" id="settingsClose" aria-label="Close dialog">&times;</button>
     </div>
     <form class="modal-body" id="settingsForm" method="dialog" autocomplete="off">
-      <p class="modal-note">Service connections. (Preview only: nothing is saved or sent.)</p>
+      <p class="modal-note" id="settingsNote">Service connections. Saved keys are never shown; leave a secret blank to keep it.</p>
       <fieldset class="field-group">
         <legend>Last.fm</legend>
-        <label class="field" for="setLfmUser"><span>Username</span><input class="input" id="setLfmUser" type="text" spellcheck="false"></label>
+        <label class="field" for="setLfmUser"><span>Last.fm username</span><input class="input" id="setLfmUser" type="text" spellcheck="false"></label>
         <label class="field" for="setLfmKey"><span>API key</span><input class="input" id="setLfmKey" type="password"></label>
         <label class="field" for="setLfmSecret"><span>API secret</span><input class="input" id="setLfmSecret" type="password"></label>
         <label class="field" for="setLfmSession"><span>Session key</span><input class="input" id="setLfmSession" type="password"></label>
         <div class="link-row">
           <button type="button" class="btn" id="btnGetLfmSession">Get Last.FM Session Key</button>
+          <button type="button" class="btn btn-go" id="btnFinishLfm" hidden>I've approved it &mdash; fetch key</button>
         </div>
       </fieldset>
       <fieldset class="field-group">
         <legend>ListenBrainz</legend>
         <label class="field" for="setLbToken"><span>User token</span><input class="input" id="setLbToken" type="password"></label>
         <div class="link-row">
-          <a class="btn" id="btnGetLbToken" href="https://listenbrainz.org/settings/" target="_blank" rel="noopener noreferrer">Get ListenBrainz Token</a>
+          <a class="btn" id="btnGetLbToken" href="#">Get ListenBrainz Token</a>
         </div>
       </fieldset>
       <fieldset class="field-group">
         <legend>Discogs</legend>
+        <label class="field" for="setDiscogsUser"><span>Username</span><input class="input" id="setDiscogsUser" type="text" spellcheck="false"></label>
         <label class="field" for="setDiscogsToken"><span>Personal token</span><input class="input" id="setDiscogsToken" type="password"></label>
         <div class="link-row">
-          <a class="btn" id="btnGetDiscogsToken" href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener noreferrer">Get Discogs Token</a>
+          <a class="btn" id="btnGetDiscogsToken" href="#">Get Discogs Token</a>
         </div>
       </fieldset>
       <fieldset class="field-group">
         <legend>Discord</legend>
-        <label class="check" for="setDiscord"><input id="setDiscord" type="checkbox" checked> Show what I'm spinning in Discord (Rich Presence)</label>
+        <label class="field" for="setDiscordId"><span>Discord App ID</span><input class="input" id="setDiscordId" type="text" spellcheck="false"></label>
       </fieldset>
+      <fieldset class="field-group">
+        <legend>Listening</legend>
+        <label class="field" for="setSample"><span>Sample length (sec)</span><input class="input" id="setSample" type="text" inputmode="numeric"></label>
+        <label class="field" for="setPoll"><span>Listen interval (sec)</span><input class="input" id="setPoll" type="text" inputmode="numeric"></label>
+        <label class="field" for="setCooldown"><span>Cooldown guard (sec)</span><input class="input" id="setCooldown" type="text" inputmode="numeric"></label>
+      </fieldset>
+      <p class="modal-note is-error" id="settingsError" role="alert" hidden></p>
       <div class="modal-actions">
         <button type="button" class="btn" id="btnOpenDataFolder">Open Data Folder</button>
         <span class="spacer"></span>

@@ -1109,3 +1109,30 @@ dialog.modal form.modal-body {
   overflow: auto;
 }
 
+
+/* ---------- Desktop bridge additions ---------- */
+[hidden] { display: none !important; }
+
+.art-canvas { object-fit: cover; }
+
+.sync-line {
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal-note.is-error { color: var(--bad, #e5534b); }
+
+.tabs:empty::before {
+  content: "No record on the platter yet";
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  padding: 6px var(--sp-2);
+}
+
+
+.art-canvas { height: auto; }
+

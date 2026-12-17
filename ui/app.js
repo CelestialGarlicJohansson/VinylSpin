@@ -1,58 +1,24 @@
-/* ==========================================================================
-   VinylSpin — static UI preview (sample data only; no audio, no backend).
-   Open ui/index.html directly in a browser. Colors come from the active
-   skin's CSS tokens in styles.css. The live input feed, detections,
-   scrobbles and Discogs sync are simulated so the layout can be reviewed.
+﻿/* ==========================================================================
+   VinylSpin UI. In the desktop app (pywebview) every action goes through
+   window.pywebview.api.* and every update arrives via VinylBridge.onEvent().
+   Opened in a plain browser there is no backend, so a tiny mock (see the
+   bottom of this file) stands in so the layout can still be reviewed.
    There are no playback controls: VinylSpin listens to a record, it does
-   not play audio.
+   not play audio, and the Discogs cache has no track durations, so the
+   Now Spinning clock shows elapsed time since the last detection.
    ========================================================================== */
 (function () {
   'use strict';
 
-  /* ---------- Sample data: [title, seconds] per side ---------- */
-  var RECORDS = {
-    dsotm: {
-      id: 'dsotm', artist: 'Pink Floyd', title: 'The Dark Side of the Moon', year: 1973,
-      format: 'LP', rpm: '33\u2153', catno: 'SHVL 804', art: 'prism',
-      sides: {
-        A: [['Speak to Me / Breathe', 237], ['On the Run', 215], ['Time', 413], ['The Great Gig in the Sky', 283]],
-        B: [['Money', 383], ['Us and Them', 469], ['Any Colour You Like', 206], ['Brain Damage', 226], ['Eclipse', 123]]
-      }
-    },
-    wall: {
-      id: 'wall', artist: 'Pink Floyd', title: 'The Wall', year: 1979,
-      format: '2\u00D7LP', rpm: '33\u2153', catno: 'SHDW 411', art: 'bricks',
-      sides: {
-        A: [['In the Flesh?', 200], ['The Thin Ice', 147], ['Another Brick in the Wall, Pt. 1', 191], ['The Happiest Days of Our Lives', 106], ['Another Brick in the Wall, Pt. 2', 239], ['Mother', 332]],
-        B: [['Goodbye Blue Sky', 165], ['Empty Spaces', 130], ['Young Lust', 205], ['One of My Turns', 221], ["Don't Leave Me Now", 248], ['Another Brick in the Wall, Pt. 3', 74], ['Goodbye Cruel World', 76]],
-        C: [['Hey You', 280], ['Is There Anybody Out There?', 164], ['Nobody Home', 206], ['Vera', 95], ['Bring the Boys Back Home', 81], ['Comfortably Numb', 383]],
-        D: [['The Show Must Go On', 96], ['In the Flesh', 255], ['Run Like Hell', 260], ['Waiting for the Worms', 244], ['Stop', 30], ['The Trial', 313], ['Outside the Wall', 101]]
-      }
-    }
-  };
-
-  var SIDE_LETTERS = ['A', 'B', 'C', 'D'];
-
-  // Records heard but not found in the Discogs collection (sample).
-  var MISSING = [
-    { artist: 'Radiohead', title: 'OK Computer', reason: 'Not in Discogs collection' },
-    { artist: 'Talking Heads', title: 'Remain in Light', reason: 'Pressing not matched' },
-    { artist: 'Nina Simone', title: 'Pastel Blues', reason: 'Tracklist incomplete' },
-    { artist: 'Joni Mitchell', title: 'Blue', reason: 'Not in Discogs collection' }
-  ];
-
-  // Audio inputs (values match the <option> values in index.html). Gain only
-  // scales the simulated signal meter.
-  var INPUT_GAIN = { 'line-uca202': 1, 'line-onboard': 0.9, 'mic-array': 0.5, 'mic-usb': 0.55 };
-
-  // What "Sample Now" pretends to hear, in order, then wraps around.
-  var DETECTS = [
-    { rec: 'wall', title: 'Comfortably Numb', pos: 95, match: 97 },
-    { rec: 'dsotm', title: 'Money', pos: 40, match: 99 },
-    { rec: 'dsotm', title: 'Time', pos: 204, match: 99 }
-  ];
-
   var SKINS = { 'midnight-cobalt': 'Midnight Cobalt', 'classic-slate': 'Classic Slate', 'dark-olive': 'Dark Olive' };
+  var PEEK_MS = 20000;
+  var BARS = 150;
+  var FLAT_DB = -120;
+  var MIN_DB = -60;   // meter floor: anything quieter draws as a minimal bar
+  var PLACEHOLDER_ART = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#0b0b0b"/>' +
+    '<circle cx="50" cy="50" r="42" fill="#151515" stroke="#2a2a2a"/><circle cx="50" cy="50" r="30" fill="none" stroke="#222"/>' +
+    '<circle cx="50" cy="50" r="14" fill="#3a4a6b"/><circle cx="50" cy="50" r="2.5" fill="#0b0b0b"/></svg>');
 
   /* ---------- Helpers ---------- */
   function $(id) { return document.getElementById(id); }
@@ -63,63 +29,62 @@
     return n;
   }
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
-  function fmt(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + pad2(s % 60); }
+  function fmt(s) { s = Math.max(0, Math.floor(s)); return pad2(Math.floor(s / 60)) + ':' + pad2(s % 60); }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
-  function groupInt(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
-
-  // Flat, continuously numbered tracklist across all sides (01, 02, ... as on Discogs).
-  function flatten(rec) {
-    if (rec.flat) { return rec.flat; }
-    var out = [];
-    SIDE_LETTERS.forEach(function (side) {
-      (rec.sides[side] || []).forEach(function (t) {
-        out.push({ i: out.length, side: side, n: out.length + 1, title: t[0], dur: t[1] });
-      });
-    });
-    rec.flat = out;
-    return out;
-  }
-  function sideTracks(rec, side) {
-    return flatten(rec).filter(function (t) { return t.side === side; });
-  }
-  function hasSide(rec, side) { return !!(rec.sides[side] && rec.sides[side].length); }
 
   /* ---------- State ---------- */
   var state = {
-    rec: RECORDS.dsotm,
-    cur: 2,               // "Time"
-    side: 'A',            // side tab being viewed
-    pos: 204,             // seconds heard of the current track (03:24)
-    listening: true,
-    sel: null,            // selected row (flat index) in the tracklist
-    scrobbled: {},        // "recordId:index" -> true
-    submitted: false,     // current track already sent to Last.fm
-    total: 14852,         // Last.fm scrobble count (sample)
-    detectIdx: 0,
-    match: 99,
+    status: 'idle',        // idle | listening | stopping
+    tl: null,              // {release_id, artist, title, year, sides[], tracks[{i, side, pos, title}]}
+    now: null,             // last confirmed detection payload
+    cur: -1,               // index into tl.tracks of the spinning track (-1 = unknown)
+    side: '',              // side tab being viewed
+    peek: false,           // viewing a side other than the one spinning
+    sel: null,
+    scrobbled: {},         // "releaseId:index" -> true
+    detectedAt: 0,         // Date.now() of the last detection (elapsed clock)
+    level: FLAT_DB,
     syncing: false,
-    peek: false,          // user is looking at a side other than the one spinning
-    ended: false          // last track of the record finished
+    coffeeUrl: '',
+    missing: [],
+    missingSel: {}         // key -> true
   };
-  state.scrobbled['dsotm:0'] = true;
-  state.scrobbled['dsotm:1'] = true;
-  state.side = flatten(state.rec)[state.cur].side;
+  var bridge = null;       // real pywebview api, or the mock
+  var peekTimer = null;
 
-  function track() { return flatten(state.rec)[state.cur]; }
-  function skey(i) { return state.rec.id + ':' + i; }
+  function listening() { return state.status === 'listening'; }
+  function tracks() { return state.tl ? state.tl.tracks : []; }
+  function sides() { return state.tl ? state.tl.sides : []; }
+  function skey(i) { return (state.tl ? state.tl.release_id : '') + ':' + i; }
+  function sideLetter(label) { return String(label || '').replace(/^Side\s+/i, ''); }
+
+  /* ---------- Bridge calls ---------- */
+  // Every call resolves to a plain value; a failure is logged and resolves to {ok:false}.
+  function call(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    if (!bridge || typeof bridge[name] !== 'function') { return Promise.resolve({ ok: false, error: 'Backend not ready' }); }
+    return Promise.resolve().then(function () { return bridge[name].apply(bridge, args); }).catch(function (e) {
+      logLine('bad', name + ' failed: ' + (e && e.message ? e.message : e));
+      return { ok: false, error: String(e) };
+    });
+  }
+  function report(res, okMsg) {
+    if (res && res.ok === false) { logLine('warn', res.error || 'Action failed'); }
+    else if (okMsg) { logLine('ok', okMsg); }
+    return res;
+  }
+  function openLink(url) { if (url) { call('open_url', url).then(report); } }
 
   /* ---------- Status log ---------- */
   function stamp() {
     var d = new Date();
     return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
   }
-
   // level: ok | warn | bad | info
   function logLine(level, msg, when) {
     var t = when || stamp();
     var cls = level === 'info' ? '' : level;
-    var bar = $('statusMsg');
-    bar.textContent = '[' + t + '] ' + msg;
+    $('statusMsg').textContent = '[' + t + '] ' + msg;
     var row = el('div', 'logline');
     row.appendChild(el('time', null, t));
     row.appendChild(el('span', cls, msg));
@@ -128,7 +93,6 @@
     while (panel.children.length > 200) { panel.removeChild(panel.firstChild); }
     panel.scrollTop = panel.scrollHeight;
   }
-
   function setLogOpen(open) {
     $('logPanel').hidden = !open;
     $('logToggle').setAttribute('aria-expanded', String(open));
@@ -137,22 +101,19 @@
     resizeCanvases();
   }
 
-  /* ---------- Tracklist (Side tabs + table) ---------- */
-  function pct() {
-    var d = track().dur;
-    return d ? Math.min(100, Math.round(state.pos / d * 100)) : 0;
-  }
-  function nowStatusText() { return 'Now Spinning \u25C0 (' + pct() + '% heard)'; }
+  /* ---------- Tracklist (side tabs + table) ---------- */
+  function sideTracks(side) { return tracks().filter(function (t) { return t.side === side; }); }
+  function activeSide() { return state.cur >= 0 && tracks()[state.cur] ? tracks()[state.cur].side : (sides()[0] || ''); }
 
   function statusFor(t) {
-    if (t.i === state.cur) { return { cls: 'st-now', text: nowStatusText() }; }
+    if (t.i === state.cur) { return { cls: 'st-now', text: listening() ? 'Now Spinning \u25C0' : 'Last detected' }; }
     if (state.scrobbled[skey(t.i)]) { return { cls: 'st-scrobbled', text: 'Scrobbled \u2713' }; }
-    return { cls: 'st-upcoming', text: t.i < state.cur ? 'Not heard' : 'Upcoming' };
+    return { cls: 'st-upcoming', text: '' };
   }
 
   function selectRow(i) {
     state.sel = i;
-    if (state.peek) { armPeek(); }   // still browsing: keep the peek alive
+    if (state.peek) { armPeek(); }
     var rows = $('tracks').children;
     for (var k = 0; k < rows.length; k++) {
       var on = Number(rows[k].dataset.i) === i;
@@ -163,31 +124,45 @@
 
   function renderPreview() {
     var box = $('sidePreview');
-    var next = SIDE_LETTERS[SIDE_LETTERS.indexOf(state.side) + 1];
-    if (!next || !hasSide(state.rec, next)) { box.hidden = true; return; }
-    var bits = sideTracks(state.rec, next).slice(0, 3).map(function (t) {
-      return pad2(t.n) + '. ' + t.title + ' (' + fmt(t.dur) + ')';
-    });
-    box.textContent = 'Side ' + next + ' Preview: ' + bits.join(' | ');
+    var next = sides()[sides().indexOf(state.side) + 1];
+    if (!next) { box.hidden = true; return; }
+    var bits = sideTracks(next).slice(0, 3).map(function (t) { return t.pos + '. ' + t.title; });
+    box.textContent = next + ' Preview: ' + bits.join(' | ');
     box.hidden = false;
+  }
+
+  function renderTabs() {
+    var box = $('tabs');
+    box.textContent = '';
+    sides().forEach(function (s) {
+      var on = s === state.side;
+      var tab = el('button', 'tab', s);
+      tab.type = 'button';
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-selected', String(on));
+      tab.tabIndex = on ? 0 : -1;
+      tab.dataset.side = s;
+      tab.addEventListener('click', function () { setSide(s); });
+      box.appendChild(tab);
+    });
   }
 
   function renderTracks() {
     var body = $('tracks');
     body.textContent = '';
-    sideTracks(state.rec, state.side).forEach(function (t) {
+    renderTabs();
+    sideTracks(state.side).forEach(function (t) {
       var st = statusFor(t);
       var row = el('tr', 'trow' + (t.i === state.cur ? ' is-current' : '') + (t.i === state.sel ? ' is-selected' : ''));
       row.tabIndex = 0;
       row.dataset.i = String(t.i);
-      row.appendChild(el('td', 'col-num tnum', pad2(t.n) + '.'));
+      row.appendChild(el('td', 'col-num tnum', t.pos + '.'));
       var cell = el('td');
       var wrap = el('div', 'title-wrap');
       wrap.appendChild(el('span', 't', t.title));
       wrap.appendChild(el('span', 'leader'));
       cell.appendChild(wrap);
       row.appendChild(cell);
-      row.appendChild(el('td', 'col-dur tnum', fmt(t.dur)));
       row.appendChild(el('td', 'col-status ' + st.cls, st.text));
       row.addEventListener('click', function () { selectRow(t.i); });
       row.addEventListener('dblclick', function () { manualMatch(t.i); });
@@ -197,81 +172,56 @@
       });
       body.appendChild(row);
     });
-
-    SIDE_LETTERS.forEach(function (s) {
-      var tab = $('tab' + s);
-      var on = s === state.side;
-      tab.disabled = !hasSide(state.rec, s);
-      tab.setAttribute('aria-selected', String(on));
-      tab.tabIndex = on ? 0 : -1;
-    });
     renderPreview();
     updateSideUI();
   }
 
   /* ---------- Automatic side following ----------
-     state.side   = side shown in the table (viewed)
-     activeSide() = side of the track that is spinning now (detected)
-     The view follows the active side on every detection / track change.
-     Picking another tab is only a temporary peek: it returns on its own
-     after PEEK_MS, on "Back to Side X", or at the next detection. */
-  var PEEK_MS = 20000;
-  var peekTimer = null;
-
-  function activeSide() { return track().side; }
-
+     state.side = side shown in the table; activeSide() = side of the spinning track.
+     The view follows the active side on every detection. Picking another tab is a
+     temporary peek that returns by itself (PEEK_MS), on "Back to Side X", or at the
+     next detection. */
   function clearPeek() {
     if (peekTimer) { clearTimeout(peekTimer); peekTimer = null; }
     state.peek = false;
   }
-
   function armPeek() {
     if (peekTimer) { clearTimeout(peekTimer); peekTimer = null; }
     if (state.peek) { peekTimer = setTimeout(followNow, PEEK_MS); }
   }
-
   function followNow() {
     clearPeek();
-    if (state.side !== activeSide()) {
-      state.side = activeSide();
-      state.sel = null;
-      renderTracks();
-    } else {
-      updateSideUI();
-    }
+    if (state.side !== activeSide()) { state.side = activeSide(); state.sel = null; renderTracks(); }
+    else { updateSideUI(); }
   }
-
   function flashSide() {
     ['sideBadge', 'sideChip'].forEach(function (id) {
       var n = $(id);
       n.classList.remove('is-flash');
-      void n.offsetWidth;           // restart the CSS animation
+      void n.offsetWidth;
       n.classList.add('is-flash');
     });
   }
-
   function updateSideUI() {
     var now = activeSide();
-    $('sideBadge').textContent = 'Side ' + now;
+    $('sideBadge').textContent = now || 'No side';
     var chip = $('sideChip');
-    chip.textContent = state.peek
-      ? 'Viewing Side ' + state.side + ' \u00B7 now on Side ' + now
-      : 'Now on Side ' + now + ' \u00B7 auto-follow';
+    chip.textContent = !now ? 'Waiting for a detection'
+      : state.peek ? 'Viewing ' + state.side + ' \u00B7 now on ' + now
+      : 'Now on ' + now + ' \u00B7 auto-follow';
     chip.classList.toggle('is-peek', state.peek);
     var back = $('btnFollow');
     back.hidden = !state.peek;
-    back.textContent = 'Back to Side ' + now;
-    SIDE_LETTERS.forEach(function (s) {
-      var tab = $('tab' + s);
-      var isNow = s === now;
-      tab.classList.toggle('is-now', isNow);
-      if (isNow) { tab.title = 'Now spinning'; } else { tab.removeAttribute('title'); }
-    });
+    back.textContent = 'Back to ' + now;
+    var tabs = $('tabs').children;
+    for (var k = 0; k < tabs.length; k++) {
+      var isNow = tabs[k].dataset.side === now && state.cur >= 0;
+      tabs[k].classList.toggle('is-now', isNow);
+      if (isNow) { tabs[k].title = 'Now spinning'; } else { tabs[k].removeAttribute('title'); }
+    }
   }
-
-  // Manual tab pick = temporary peek, never the primary workflow.
   function setSide(side) {
-    if (side === state.side || !hasSide(state.rec, side)) { return; }
+    if (side === state.side) { return; }
     state.side = side;
     state.sel = null;
     state.peek = side !== activeSide();
@@ -280,178 +230,169 @@
   }
 
   /* ---------- Now Spinning card, art column, service pills ---------- */
-  function setPill(id, label, on) {
-    var p = $(id);
-    p.textContent = label + (on ? ' \u2713' : '');
-    p.classList.toggle('is-off', !on);
+  function setPill(id, p) {
+    var n = $(id);
+    n.textContent = p.text + (p.on ? ' \u2713' : '');
+    n.classList.toggle('is-off', !p.on);
+  }
+  function applyServices(s) {
+    setPill('pillLastfm', s.lastfm);
+    setPill('pillLb', s.listenbrainz);
+    setPill('pillDiscord', s.discord);
+  }
+
+  function elapsedText() {
+    return state.detectedAt ? 'Detected ' + fmt((Date.now() - state.detectedAt) / 1000) + ' ago' : '';
   }
 
   function updateNow() {
-    var rec = state.rec;
-    var t = track();
-    $('nowHead').textContent = 'Now Spinning: ' + rec.artist + ' \u2014 ' + t.title;
-    $('nowTitle').textContent = t.title;
-    $('nowAlbum').textContent = rec.artist + ' \u2014 ' + rec.title + ' (' + rec.year + ' ' + rec.format.replace('2\u00D7', '') + ')';
-    $('nowSub').textContent = 'Side ' + t.side + ', Track ' + t.n + ' \u00B7 ' + fmt(state.pos).replace(/^(\d):/, '0$1:') + ' / ' + fmt(t.dur).replace(/^(\d):/, '0$1:');
-
-    var on = state.listening;
-    setPill('pillLastfm', on ? (state.submitted ? 'Last.fm: Scrobbled' : 'Last.fm: Scrobbling') : 'Last.fm: Idle', on);
-    setPill('pillLb', on ? 'ListenBrainz: Scrobbling' : 'ListenBrainz: Idle', on);
-    setPill('pillDiscord', on ? 'Discord RPC: Active' : 'Discord RPC: Idle', on);
-
-    var link = $('discogsLink');
-    link.href = 'https://www.discogs.com/search/?q=' + encodeURIComponent(rec.artist + ' ' + rec.title) + '&type=release';
-    $('discogsText').textContent = 'View release on Discogs (ID: #' + rec.catno + ')';
-    $('metaFormat').textContent = rec.format + ' ' + rec.rpm + ' RPM';
-    $('metaMatch').textContent = 'Match confidence: ' + state.match + '%';
-    document.title = (on ? '\u25CF ' : '') + t.title + ' \u2014 VinylSpin';
-  }
-
-  // Cheap per-second refresh: only the text that depends on the heard-time clock.
-  function updateClock() {
-    var t = track();
-    $('nowSub').textContent = 'Side ' + t.side + ', Track ' + t.n + ' \u00B7 ' + fmt(state.pos).replace(/^(\d):/, '0$1:') + ' / ' + fmt(t.dur).replace(/^(\d):/, '0$1:');
-    var cur = $('tracks').querySelector('tr.is-current .col-status');
-    if (cur) { cur.textContent = nowStatusText(); }
-    // Last.fm rule: scrobble once half the track (or 4 minutes) has been heard.
-    if (state.listening && !state.submitted && state.pos >= Math.min(t.dur / 2, 240)) {
-      scrobbleCurrent('50% heard');
+    var n = state.now;
+    var t = state.cur >= 0 ? tracks()[state.cur] : null;
+    var art = $('art');
+    if (!n) {
+      $('nowHead').textContent = 'Now Spinning';
+      $('nowTitle').textContent = 'Nothing detected yet';
+      $('nowAlbum').textContent = '';
+      $('nowSub').textContent = '';
+      $('discogsLink').hidden = true;
+      $('metaFormat').textContent = '\u2014';
+      $('metaMatch').textContent = 'Source: \u2014';
+      if (art.getAttribute('src') !== PLACEHOLDER_ART) { art.src = PLACEHOLDER_ART; }
+      document.title = 'VinylSpin';
+      updateSideUI();
+      return;
     }
+    $('nowHead').textContent = 'Now Spinning: ' + n.artist + ' \u2014 ' + n.track;
+    $('nowTitle').textContent = n.track;
+    $('nowAlbum').textContent = n.artist + ' \u2014 ' + n.album + (n.year ? ' (' + n.year + ')' : '');
+    $('nowSub').textContent = (t ? t.side + ', Track ' + t.pos + ' \u00B7 ' : '') + elapsedText();
+    var link = $('discogsLink');
+    link.hidden = !n.discogs_url;
+    link.dataset.url = n.discogs_url || '';
+    $('discogsText').textContent = 'View release on Discogs (#' + n.release_id + ')';
+    $('metaFormat').textContent = n.format || '\u2014';
+    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', local_fp: 'Local fingerprint', manual: 'Manual match' }[n.source] || n.source || '\u2014');
+    var want = n.art_url || PLACEHOLDER_ART;
+    if (art.getAttribute('src') !== want) { art.src = want; }   // skins never touch the art
+    document.title = (listening() ? '\u25CF ' : '') + n.track + ' \u2014 VinylSpin';
+    updateSideUI();
   }
 
-  function setListening(on) {
-    state.listening = on;
-    $('btnStart').disabled = on;
+  function setStatus(status) {
+    state.status = status;
+    var on = status === 'listening';
+    $('btnStart').disabled = status !== 'idle';
     $('btnStopListen').disabled = !on;
-    var pill = $('listenPill');
-    pill.classList.toggle('is-idle', !on);
-    $('listenText').textContent = on ? 'Listening' : 'Idle';
+    $('btnSample').disabled = !on;
+    $('listenPill').classList.toggle('is-idle', !on);
+    $('listenText').textContent = status === 'listening' ? 'Listening' : status === 'stopping' ? 'Stopping' : 'Idle';
     $('sigState').textContent = on ? 'Active' : 'Idle';
     $('sigState').className = on ? 'ok' : 'warn';
-    updateNow();
-  }
-
-  // Confirms the track on screen: scrobbles it once, as VinylSpin does after a confirmed match.
-  function scrobbleCurrent(how) {
-    var k = skey(state.cur);
-    if (state.scrobbled[k] || state.submitted) { return; }
-    state.scrobbled[k] = true;
-    state.submitted = true;
-    state.total += 1;
-    logLine('ok', 'Scrobble submitted to Last.fm (Total: ' + groupInt(state.total) + ')' + (how ? ' \u2014 ' + how : ''));
-    updateNow();
-  }
-
-  /* ---------- Detection (simulated recognition) ---------- */
-  function findTrack(rec, title) {
-    var all = flatten(rec);
-    for (var i = 0; i < all.length; i++) { if (all[i].title === title) { return all[i].i; } }
-    return 0;
-  }
-
-  // Show a recognized track. `seconds` is how far into the track the sample landed.
-  function showDetection(rec, index, seconds, match) {
-    var changedRecord = rec !== state.rec;
-    var prevSide = activeSide();
-    var prevView = state.side;
-    state.rec = rec;
-    state.cur = index;
-    state.pos = seconds;
-    state.match = match;
-    state.submitted = !!state.scrobbled[skey(index)];
-    state.sel = null;
-    state.ended = false;
-    clearPeek();                    // a new detection always returns the view to the spinning side
-    state.side = track().side;
-    if (changedRecord) { drawArt(); }
+    if (!on) { state.level = FLAT_DB; }
     renderTracks();
     updateNow();
-    var sideChanged = !changedRecord && prevSide !== state.side;
-    if (sideChanged) {
-      logLine('info', 'Side ' + state.side + ' is now spinning \u2014 tracklist switched automatically');
+  }
+
+  /* ---------- Events from Python ---------- */
+  function applyTracklist(tl) {
+    var changedRecord = (tl ? tl.release_id : null) !== (state.tl ? state.tl.release_id : null);
+    state.tl = tl;
+    if (!tl) { state.cur = -1; state.side = ''; state.scrobbled = {}; }
+    if (changedRecord) { state.scrobbled = {}; clearPeek(); }
+    if (tl && sides().indexOf(state.side) < 0) { state.side = sides()[0] || ''; }
+    renderTracks();
+  }
+
+  // A confirmed detection: follow the spinning track's side automatically.
+  function applyNow(n) {
+    var prevSide = activeSide();
+    state.now = n;
+    state.cur = n && n.track_index >= 0 ? n.track_index : -1;
+    state.detectedAt = Date.now();
+    state.sel = null;
+    clearPeek();
+    var side = activeSide();
+    var changed = side !== state.side || side !== prevSide;
+    state.side = side;
+    renderTracks();
+    updateNow();
+    if (changed && side) {
+      logLine('info', side + ' is now spinning \u2014 tracklist switched automatically');
+      flashSide();
     }
-    if (sideChanged || changedRecord || prevView !== state.side) { flashSide(); }
   }
 
-  // The heard-clock reached the end of the track: the next track starts,
-  // and the side tab follows it automatically (e.g. A4 -> B1).
-  function advanceTrack() {
-    var next = flatten(state.rec)[state.cur + 1];
-    if (!next) {
-      state.ended = true;
-      logLine('info', 'End of record: ' + state.rec.title + ' (waiting for the next detection)');
-      return;
-    }
-    logLine('ok', 'Track change: ' + state.rec.artist + ' \u2014 ' + next.title + ' (Side ' + next.side + ', ' + pad2(next.n) + ')');
-    showDetection(state.rec, next.i, 0, state.match);
-  }
-
-  function sampleNow() {
-    if (!state.listening) {
-      logLine('warn', 'Start listening first, then Sample Now');
-      return;
-    }
-    var d = DETECTS[state.detectIdx % DETECTS.length];
-    state.detectIdx += 1;
-    var rec = RECORDS[d.rec];
-    var idx = findTrack(rec, d.title);
-    logLine('info', 'Sampling ' + $('inputSelect').selectedOptions[0].textContent.replace(/^\[\d+\]\s*/, '') + ' ...');
-    var btn = $('btnSample');
-    btn.disabled = true;
-    setTimeout(function () {
-      btn.disabled = false;
-      logLine('ok', 'Match: ' + rec.artist + ' \u2014 ' + d.title + ' (' + d.match + '%, Side ' + flatten(rec)[idx].side + ')');
-      showDetection(rec, idx, d.pos, d.match);
-      if (!state.scrobbled[skey(idx)]) {
-        setTimeout(function () {
-          // Only scrobble if the same track is still on screen.
-          if (state.rec === rec && state.cur === idx) { scrobbleCurrent('sample match'); }
-        }, 900);
-      }
-    }, 900);
-  }
-
-  // Double-click / Enter on a tracklist row: tell VinylSpin what is spinning.
-  function manualMatch(i) {
-    var t = flatten(state.rec)[i];
-    showDetection(state.rec, i, 0, 100);
-    logLine('ok', 'Manual match: ' + state.rec.artist + ' \u2014 ' + t.title + ' (' + t.side + ', ' + pad2(t.n) + ')');
-    scrobbleCurrent('manual');
-  }
-
-  function startListening() {
-    if (state.listening) { return; }
-    setListening(true);
-    logLine('ok', 'Listening on ' + $('inputSelect').selectedOptions[0].textContent);
-  }
-  function stopListening() {
-    if (!state.listening) { return; }
-    setListening(false);
-    logLine('warn', 'Stopped listening');
-  }
-
-  function syncDiscogs() {
-    if (state.syncing) { return; }
-    state.syncing = true;
+  function applySync(s) {
     var btn = $('btnSync');
-    btn.disabled = true;
-    btn.textContent = 'Syncing\u2026';
-    logLine('info', '[Discogs] Syncing collection ...');
-    setTimeout(function () {
-      state.syncing = false;
-      btn.disabled = false;
-      btn.textContent = 'Sync Discogs';
-      logLine('ok', '[Discogs] Collection synced: 144 releases');
-    }, 1800);
+    var line = $('syncLine');
+    state.syncing = !!s.running;
+    btn.disabled = state.syncing;
+    btn.textContent = state.syncing ? 'Syncing\u2026' : 'Sync Discogs';
+    if (state.syncing) {
+      line.hidden = false;
+      line.textContent = (s.total ? s.current + '/' + s.total + ' \u00B7 ' : '') + (s.label || 'Syncing');
+    } else {
+      line.hidden = true;
+      if (s.count != null) { logLine('ok', '[Discogs] ' + (s.username || 'Collection') + ': ' + s.count + ' releases'); }
+    }
   }
 
-  function hash(str) {
-    var h = 2166136261;
-    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
-    return h >>> 0;
+  function onEvent(msg) {
+    var d = msg.data || {};
+    switch (msg.event) {
+      case 'log': logLine(d.level || 'info', d.message, d.time); break;
+      case 'status': setStatus(d.state); break;
+      case 'services': applyServices(d); break;
+      case 'tracklist': applyTracklist(d.tracklist); break;
+      case 'now': applyNow(d); break;
+      case 'unmatched':
+        $('nowTitle').textContent = d.artist + ' \u2014 ' + d.track;
+        $('nowAlbum').textContent = 'Not in Discogs collection (pending)';
+        break;
+      case 'cleared': state.now = null; state.cur = -1; updateNow(); break;
+      case 'scrobbled':
+        if (state.tl && d.release_id === state.tl.release_id && d.track_index >= 0) {
+          state.scrobbled[skey(d.track_index)] = true;
+          renderTracks();
+        }
+        break;
+      case 'sync': applySync(d); break;
+      default: break;
+    }
   }
 
-  /* ---------- Canvas: skin colors, album art, waveform ---------- */
+  /* ---------- User actions ---------- */
+  function manualMatch(i) { call('manual_match', i).then(report); }
+  function startListening() { call('start_listening').then(report); }
+  function stopListening() { call('stop_listening').then(report); }
+  function sampleNow() { call('sample_now').then(report); }
+  function syncDiscogs() { call('sync_discogs').then(report); }
+
+  function fillInputs(inputs) {
+    var sel = $('inputSelect');
+    sel.textContent = '';
+    ['Line-In', 'Microphone'].forEach(function (g) {
+      var rows = (inputs.items || []).filter(function (r) { return r.group === g; });
+      if (!rows.length) { return; }
+      var og = document.createElement('optgroup');
+      og.label = g;
+      rows.forEach(function (r) {
+        var o = document.createElement('option');
+        o.value = r.id;
+        o.textContent = r.label;
+        og.appendChild(o);
+      });
+      sel.appendChild(og);
+    });
+    if (!sel.options.length) {
+      var none = document.createElement('option');
+      none.textContent = 'No input devices found';
+      sel.appendChild(none);
+    }
+    if (inputs.selected) { sel.value = inputs.selected; }
+  }
+
+  /* ---------- Canvas: skin colors and the live signal meter ---------- */
   var colors = {};
   function readColors() {
     var cs = getComputedStyle(document.documentElement);
@@ -459,7 +400,6 @@
       colors[k] = cs.getPropertyValue(k).trim();
     });
   }
-
   function sizeCanvas(c) {
     var dpr = window.devicePixelRatio || 1;
     var w = Math.max(1, Math.round(c.clientWidth * dpr));
@@ -469,101 +409,27 @@
   }
   function resizeCanvases() { sizeCanvas($('wave')); }
 
-  // Procedural placeholder artwork (sample only). The prism record gets a
-  // Dark Side-style triangle and spectrum; others get a hash-derived vinyl look.
-  function drawArt() {
-    var c = $('art');
-    var g = c.getContext('2d');
-    var W = c.width, H = c.height;
-    var rec = state.rec;
-    var h = hash(rec.id) % 360;
-    g.clearRect(0, 0, W, H);
-    g.fillStyle = rec.art === 'prism' ? '#0a0a0a' : rec.art === 'bricks' ? '#e9e4d6' : 'hsl(' + h + ',45%,22%)';
-    g.fillRect(0, 0, W, H);
-    if (rec.art === 'bricks') {
-      var bh = H / 9, bw = W / 4;
-      g.strokeStyle = '#2b2b2b';
-      g.lineWidth = Math.max(1, W / 120);
-      for (var row = 0; row < 9; row++) {
-        var off = row % 2 ? bw / 2 : 0;
-        g.beginPath();
-        g.moveTo(0, row * bh); g.lineTo(W, row * bh);
-        for (var x = -off; x < W; x += bw) { g.moveTo(x, row * bh); g.lineTo(x, (row + 1) * bh); }
-        g.stroke();
-      }
-    } else if (rec.art === 'prism') {
-      var cx = W / 2, cy = H / 2, s = W * 0.34;
-      var spectrum = ['#e8312a', '#f58a1f', '#f7e11d', '#35b34a', '#2b7de0', '#7a3fb5'];
-      spectrum.forEach(function (col, i) {
-        var y = cy - s * 0.1 + (i - 2.5) * (s * 0.13);
-        g.fillStyle = col;
-        g.fillRect(cx + s * 0.05, y, W - cx - s * 0.05, s * 0.11);
-      });
-      g.fillStyle = '#f2f2f2';
-      g.fillRect(0, cy - s * 0.08, cx - s * 0.1, s * 0.05);
-      g.beginPath();
-      g.moveTo(cx, cy - s);
-      g.lineTo(cx + s * 0.9, cy + s * 0.65);
-      g.lineTo(cx - s * 0.9, cy + s * 0.65);
-      g.closePath();
-      g.fillStyle = 'rgba(255,255,255,0.12)';
-      g.fill();
-      g.lineWidth = Math.max(1, W / 48);
-      g.strokeStyle = '#f2f2f2';
-      g.stroke();
-    } else {
-      var r = W * 0.42;
-      g.fillStyle = '#0b0b0b';
-      g.beginPath(); g.arc(W / 2, H / 2, r, 0, Math.PI * 2); g.fill();
-      g.strokeStyle = 'rgba(255,255,255,0.08)';
-      g.lineWidth = 1;
-      for (var k = 0.45; k < 0.95; k += 0.08) {
-        g.beginPath(); g.arc(W / 2, H / 2, r * k, 0, Math.PI * 2); g.stroke();
-      }
-      g.fillStyle = 'hsl(' + h + ',70%,55%)';
-      g.beginPath(); g.arc(W / 2, H / 2, r * 0.36, 0, Math.PI * 2); g.fill();
-      g.fillStyle = '#0b0b0b';
-      g.beginPath(); g.arc(W / 2, H / 2, r * 0.05, 0, Math.PI * 2); g.fill();
-    }
-  }
+  // Level history. The capture is mono, so both lanes show the same level. Flat when idle.
+  var feed = { l: [], r: [], cursor: 0, lastWrite: 0, dbTick: -1 };
+  (function seedFeed() { for (var i = 0; i < BARS; i++) { feed.l.push(0.02); feed.r.push(0.02); } })();
 
-  /* ---------- Live input feed (simulated; two lanes = left / right channel) ---------- */
-  var BARS = 150;
-  var feed = { l: [], r: [], cursor: 0, env: 0.5, lastWrite: 0, dbTick: -1 };
-  (function seedFeed() {
-    for (var i = 0; i < BARS; i++) {
-      feed.l.push(0.15 + Math.random() * 0.5);
-      feed.r.push(0.15 + Math.random() * 0.5);
-    }
-    feed.cursor = Math.floor(BARS * 0.47);
-  })();
+  function levelToUnit(db) { return clamp((db - MIN_DB) / (0 - MIN_DB), 0.02, 1); }
 
-  // One new sample per ~45 ms while listening. Amplitude drifts like music,
-  // scaled by the selected input's gain; silence when not listening.
   function pushFeed(now) {
     if (now - feed.lastWrite < 45) { return; }
     feed.lastWrite = now;
-    var gain = INPUT_GAIN[$('inputSelect').value] || 1;
-    var a = 0.03, b = 0.03;
-    if (state.listening) {
-      feed.env = clamp(feed.env + (Math.random() - 0.5) * 0.28, 0.2, 1);
-      a = clamp(feed.env * gain * (0.5 + Math.random() * 0.5), 0.04, 1);
-      b = clamp(feed.env * gain * (0.45 + Math.random() * 0.5), 0.04, 1);
-    }
-    feed.l[feed.cursor] = a;
-    feed.r[feed.cursor] = b;
+    var u = levelToUnit(state.level);
+    feed.l[feed.cursor] = u;
+    feed.r[feed.cursor] = u;
     feed.cursor = (feed.cursor + 1) % BARS;
   }
 
-  // Bars stay inside their own lane (never taller than the lane, never past the
-  // canvas edges), so the meter cannot clip at any window size or zoom level.
   function drawLane(g, data, top, laneH, W, dpr) {
     var barW = W / BARS;
     var gap = barW >= 3 * dpr ? Math.max(1, Math.round(dpr)) : 0;
     var mid = top + laneH / 2;
     var maxH = Math.max(dpr, laneH);
     for (var i = 0; i < BARS; i++) {
-      // Left of the sweep cursor = freshly captured (green); right of it = previous pass (amber).
       g.fillStyle = i < feed.cursor ? colors['--wave-played'] : colors['--wave-live'];
       var bh = clamp(data[i] * laneH * 0.9, dpr, maxH);
       var x = Math.floor(i * barW);
@@ -574,7 +440,7 @@
 
   function drawWave(now) {
     var c = $('wave');
-    if (!c.clientWidth || !c.clientHeight) { return; }   // hidden or collapsed: nothing to draw
+    if (!c.clientWidth || !c.clientHeight) { return; }
     var dpr = sizeCanvas(c);
     var g = c.getContext('2d');
     var W = c.width, H = c.height;
@@ -582,7 +448,7 @@
     g.clearRect(0, 0, W, H);
     var pad = Math.max(2, Math.round(5 * dpr));
     var laneH = Math.max(dpr * 4, (H - pad * 3) / 2);
-    g.globalAlpha = state.listening ? 1 : 0.35;           // dim, still-clean meter when idle
+    g.globalAlpha = listening() ? 1 : 0.35;
     drawLane(g, feed.l, pad, laneH, W, dpr);
     drawLane(g, feed.r, pad * 2 + laneH, laneH, W, dpr);
     g.globalAlpha = 1;
@@ -591,9 +457,19 @@
     g.fillRect(clamp(px, 0, W - Math.max(1, Math.round(dpr))), 0, Math.max(1, Math.round(dpr)), H);
     if (Math.floor(now / 250) !== feed.dbTick) {
       feed.dbTick = Math.floor(now / 250);
-      var db = state.listening ? Math.round(-27 + feed.env * 7 * (INPUT_GAIN[$('inputSelect').value] || 1)) : -90;
-      $('dbReadout').textContent = state.listening ? db + ' dB' : '-\u221E dB';
+      $('dbReadout').textContent = listening() && state.level > FLAT_DB + 1 ? Math.round(state.level) + ' dB' : '-\u221E dB';
     }
+  }
+
+  // Poll the level ~20x/s while listening (one cheap call; no event per audio block).
+  var polling = false;
+  function pollLevel() {
+    if (polling || !listening()) { return; }
+    polling = true;
+    call('get_level').then(function (db) {
+      state.level = typeof db === 'number' ? db : FLAT_DB;
+      polling = false;
+    });
   }
 
   /* ---------- Skins ---------- */
@@ -601,207 +477,276 @@
     if (!SKINS[name]) { name = 'midnight-cobalt'; }
     document.documentElement.setAttribute('data-skin', name);
     $('skinSelect').value = name;
-    try { localStorage.setItem('vinylspin.skin', name); } catch (e) { /* file:// may block storage */ }
-    readColors();   // skins recolor the UI only; album art is never redrawn or tinted here
+    try { localStorage.setItem('vinylspin.skin', name); } catch (e) { /* storage may be blocked */ }
+    readColors();   // skins recolor the UI only; album art is never touched
     if (!silent) { logLine('ok', 'Skin changed to ' + SKINS[name]); }
   }
 
   /* ---------- Missing Records modal ---------- */
-  var missing = MISSING.slice();
-  var missingSel = null;
+  function showModal(id) {
+    var dlg = $(id);
+    if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', ''); }
+  }
+  function hideModal(id, focusId) {
+    var dlg = $(id);
+    if (typeof dlg.close === 'function') { dlg.close(); } else { dlg.removeAttribute('open'); }
+    if (focusId) { $(focusId).focus(); }
+  }
+
+  function selectedKeys() { return Object.keys(state.missingSel).filter(function (k) { return state.missingSel[k]; }); }
 
   function renderMissing() {
     var box = $('missingList');
     box.textContent = '';
     var badge = $('missingBadge');
-    badge.textContent = String(missing.length);
-    badge.classList.toggle('is-zero', missing.length === 0);
-    $('missingSearch').disabled = missingSel === null;
-    $('missingDismiss').disabled = missingSel === null;
-    if (!missing.length) {
-      box.appendChild(el('div', 'empty-state', 'No missing records'));
-      return;
-    }
-    missing.forEach(function (m, i) {
-      var row = el('div', 'mrow');
+    badge.textContent = String(state.missing.length);
+    badge.classList.toggle('is-zero', state.missing.length === 0);
+    var picked = selectedKeys();
+    $('missingSearch').disabled = picked.length !== 1;
+    $('missingDismiss').disabled = picked.length === 0;
+    if (!state.missing.length) { box.appendChild(el('div', 'empty-state', 'No missing records')); return; }
+    state.missing.forEach(function (m) {
+      var on = !!state.missingSel[m.key];
+      var row = el('div', 'mrow' + (on ? ' is-selected' : ''));
       row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(on));
       row.tabIndex = 0;
-      if (i === missingSel) { row.classList.add('is-selected'); row.setAttribute('aria-selected', 'true'); }
-      row.appendChild(el('span', 'name', m.artist + ' \u2014 ' + m.title));
-      row.appendChild(el('span', 'reason', m.reason));
-      row.addEventListener('click', function () { missingSel = i; renderMissing(); });
+      row.appendChild(el('span', 'name', m.artist + ' \u2014 ' + (m.album || m.track)));
+      row.appendChild(el('span', 'reason', m.track ? 'Heard: ' + m.track : ''));
+      function toggle(e) {
+        if (e && (e.ctrlKey || e.metaKey)) { state.missingSel[m.key] = !on; }
+        else { state.missingSel = {}; state.missingSel[m.key] = !on; }
+        renderMissing();
+      }
+      row.addEventListener('click', toggle);
       row.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); missingSel = i; renderMissing(); }
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(e); }
       });
       box.appendChild(row);
     });
   }
 
-  function openMissing() {
-    missingSel = null;
-    renderMissing();
-    var dlg = $('missingDlg');
-    if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', ''); }
-    logLine('warn', missing.length + ' record(s) missing from the Discogs collection');
+  function loadMissing() {
+    return call('get_missing_records').then(function (rows) {
+      state.missing = Array.isArray(rows) ? rows : [];
+      renderMissing();
+    });
   }
-  function closeMissing() {
-    var dlg = $('missingDlg');
-    if (typeof dlg.close === 'function') { dlg.close(); } else { dlg.removeAttribute('open'); }
-    $('missingBtn').focus();
+  function openMissing() {
+    state.missingSel = {};
+    loadMissing().then(function () { showModal('missingDlg'); });
+  }
+  function dismissMissing() {
+    var keys = selectedKeys();
+    if (!keys.length) { return; }
+    if (!window.confirm('Remove ' + keys.length + ' record(s) from Missing Records?')) { return; }
+    call('remove_missing_records', keys).then(function (res) {
+      if (res && res.rows) { state.missing = res.rows; state.missingSel = {}; renderMissing(); }
+      report(res, 'Removed ' + (res && res.removed || 0) + ' missing record(s)');
+    });
+  }
+  function searchMissing() {
+    var m = state.missing.filter(function (r) { return state.missingSel[r.key]; })[0];
+    if (m) { call('search_discogs', m.artist, m.album || m.track).then(report); }
   }
 
-  /* ---------- Settings modal (preview only: nothing is stored or sent) ---------- */
-  function openSettings() {
-    var dlg = $('settingsDlg');
-    if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', ''); }
-    $('setLfmUser').focus();
+  /* ---------- Settings modal ---------- */
+  var SECRET_FIELDS = { setLfmSecret: 'LASTFM_API_SECRET', setLfmSession: 'LASTFM_SESSION_KEY', setLbToken: 'LISTENBRAINZ_TOKEN', setDiscogsToken: 'DISCOGS_TOKEN' };
+  var PLAIN_FIELDS = {
+    setLfmUser: 'LASTFM_USERNAME', setLfmKey: 'LASTFM_API_KEY', setDiscogsUser: 'DISCOGS_USERNAME',
+    setDiscordId: 'DISCORD_APP_ID', setSample: 'RECORD_SECONDS', setPoll: 'LISTEN_INTERVAL_SEC', setCooldown: 'SCROBBLE_COOLDOWN_SEC'
+  };
+
+  function settingsError(msg) {
+    var n = $('settingsError');
+    n.textContent = msg || '';
+    n.hidden = !msg;
   }
-  function closeSettings() {
-    var dlg = $('settingsDlg');
-    if (typeof dlg.close === 'function') { dlg.close(); } else { dlg.removeAttribute('open'); }
-    $('btnSettings').focus();
+
+  function openSettings() {
+    settingsError('');
+    $('btnFinishLfm').hidden = true;
+    call('get_settings').then(function (s) {
+      if (!s || !s.values) { return; }
+      Object.keys(PLAIN_FIELDS).forEach(function (id) { $(id).value = s.values[PLAIN_FIELDS[id]] || ''; });
+      Object.keys(SECRET_FIELDS).forEach(function (id) {
+        var set = !!(s.secrets && s.secrets[SECRET_FIELDS[id]]);
+        $(id).value = '';
+        $(id).placeholder = set ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : '';
+      });
+      showModal('settingsDlg');
+      $('setLfmUser').focus();
+    });
+  }
+  function closeSettings() { hideModal('settingsDlg', 'btnSettings'); }
+
+  function saveSettings(e) {
+    e.preventDefault();
+    var payload = { values: {}, secrets: {} };
+    Object.keys(PLAIN_FIELDS).forEach(function (id) { payload.values[PLAIN_FIELDS[id]] = $(id).value; });
+    Object.keys(SECRET_FIELDS).forEach(function (id) { payload.secrets[SECRET_FIELDS[id]] = $(id).value; });
+    call('save_settings', payload).then(function (res) {
+      if (res && res.ok) { closeSettings(); } else { settingsError(res && res.error || 'Could not save settings'); }
+    });
+  }
+
+  function beginLastfmAuth() {
+    settingsError('');
+    call('lastfm_begin_auth', $('setLfmKey').value, $('setLfmSecret').value).then(function (res) {
+      if (res && res.ok) {
+        $('btnFinishLfm').hidden = false;
+        logLine('info', 'Approve access on Last.fm in your browser, then click "fetch key"');
+      } else { settingsError(res && res.error); }
+    });
+  }
+  function finishLastfmAuth() {
+    call('lastfm_finish_auth').then(function (res) {
+      if (res && res.ok) {
+        $('setLfmSession').value = res.session_key;
+        $('btnFinishLfm').hidden = true;
+        logLine('ok', 'Last.fm session key fetched \u2014 click Save Settings to keep it');
+      } else { settingsError(res && res.error); }
+    });
   }
 
   /* ---------- Animation loop ---------- */
-  // The "heard" clock only tells how far into the current track the listener is
-  // (it advances while listening; it is not audio playback).
-  var last = performance.now();
+  var lastPoll = 0;
   var lastSecond = -1;
   function frame(now) {
-    var dt = Math.min(0.25, (now - last) / 1000);
-    last = now;
-    if (state.listening && !state.ended) {
-      state.pos = Math.min(track().dur, state.pos + dt);
-      var s = Math.floor(state.pos);
-      if (s !== lastSecond) { lastSecond = s; updateClock(); }
-      if (state.pos >= track().dur) { advanceTrack(); }
-    }
+    if (now - lastPoll >= 50) { lastPoll = now; pollLevel(); }
+    var s = Math.floor(now / 1000);
+    if (s !== lastSecond) { lastSecond = s; if (state.now) { updateNow(); } }
     drawWave(now);
     requestAnimationFrame(frame);
   }
 
-  /* ---------- Init ---------- */
+  /* ---------- Wiring ---------- */
+  function on(id, ev, fn) { $(id).addEventListener(ev, fn); }
+
+  function bind() {
+    on('btnStart', 'click', startListening);
+    on('btnStopListen', 'click', stopListening);
+    on('btnSample', 'click', sampleNow);
+    on('btnSync', 'click', syncDiscogs);
+    on('btnRefresh', 'click', function () { call('refresh_inputs').then(function (r) { if (r && r.items) { fillInputs(r); } }); });
+    on('inputSelect', 'change', function (e) { call('select_input', e.target.value).then(report); });
+    on('btnFollow', 'click', followNow);
+    on('skinSelect', 'change', function (e) { setSkin(e.target.value); });
+    on('logToggle', 'click', function () { setLogOpen($('logPanel').hidden); });
+    $('tabs').addEventListener('keydown', function (e) {
+      var d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (!d) { return; }
+      var s = sides()[sides().indexOf(state.side) + d];
+      if (s) { setSide(s); var t = $('tabs').querySelector('[data-side="' + s + '"]'); if (t) { t.focus(); } }
+    });
+
+    on('lnkInfo', 'click', function () { var n = state.now; if (n && n.discogs_url) { openLink(n.discogs_url); } else { logLine('info', 'No active release yet'); } });
+    on('lnkMatch', 'click', function () { logLine('info', 'Manual match: double-click a track in the list to confirm it'); });
+    on('lnkLastfm', 'click', function () { call('open_lastfm_profile').then(report); });
+    on('discogsLink', 'click', function (e) { e.preventDefault(); openLink(this.dataset.url); });
+    on('btnCoffee', 'click', function (e) { e.preventDefault(); openLink(state.coffeeUrl || 'https://buymeacoffee.com/CelestialGarlic'); });
+    on('btnGetLbToken', 'click', function (e) { e.preventDefault(); openLink('https://listenbrainz.org/settings/'); });
+    on('btnGetDiscogsToken', 'click', function (e) { e.preventDefault(); openLink('https://www.discogs.com/settings/developers'); });
+    on('btnOpenDataFolder', 'click', function () { call('open_data_folder').then(report); });
+    on('btnGetLfmSession', 'click', beginLastfmAuth);
+    on('btnFinishLfm', 'click', finishLastfmAuth);
+
+    on('missingBtn', 'click', openMissing);
+    on('missingClose', 'click', function () { hideModal('missingDlg', 'missingBtn'); });
+    on('missingDone', 'click', function () { hideModal('missingDlg', 'missingBtn'); });
+    on('missingSearch', 'click', searchMissing);
+    on('missingDismiss', 'click', dismissMissing);
+    on('missingDlg', 'click', function (e) { if (e.target === e.currentTarget) { hideModal('missingDlg', 'missingBtn'); } });
+
+    on('btnSettings', 'click', openSettings);
+    on('settingsClose', 'click', closeSettings);
+    on('settingsCancel', 'click', closeSettings);
+    on('settingsForm', 'submit', saveSettings);
+    on('settingsDlg', 'click', function (e) { if (e.target === e.currentTarget) { closeSettings(); } });
+
+    window.addEventListener('resize', resizeCanvases);
+    if (typeof ResizeObserver === 'function') { new ResizeObserver(resizeCanvases).observe($('wave')); }
+  }
+
+  /* ---------- Startup ---------- */
+  function hydrate(s) {
+    fillInputs(s.inputs || {});
+    applyServices(s.services);
+    state.coffeeUrl = s.coffee_url || '';
+    state.scrobbled = {};
+    state.tl = s.tracklist || null;
+    state.now = s.now || null;
+    state.cur = state.now && state.now.track_index >= 0 ? state.now.track_index : -1;
+    state.detectedAt = state.now ? Date.now() : 0;
+    state.side = activeSide();
+    (s.log || []).forEach(function (l) { logLine(l.level || 'info', l.message, l.time); });
+    applySync(s.sync || { running: false });
+    var badge = $('missingBadge');
+    badge.textContent = String(s.missing_count || 0);
+    badge.classList.toggle('is-zero', !s.missing_count);
+    setStatus(s.status || 'idle');
+  }
+
+  function start(api) {
+    bridge = api;
+    call('ready').then(function (s) {
+      if (s && s.inputs) { hydrate(s); } else { logLine('bad', 'Backend did not answer'); }
+    });
+  }
+
   function init() {
     var saved = null;
     try { saved = localStorage.getItem('vinylspin.skin'); } catch (e) { saved = null; }
     setSkin(saved || 'midnight-cobalt', true);
-
-    renderTracks();
-    renderMissing();
-    setListening(true);
-
-    // Seed the (collapsed) status log with plausible lines.
-    logLine('ok', 'VinylSpin UI preview started (sample data)', '01:05:12');
-    logLine('ok', '[Discogs] 144 releases cached', '01:05:13');
-    logLine('warn', MISSING.length + ' record(s) missing from the Discogs collection', '01:05:13');
-    logLine('ok', 'Listening on [2] Line In (Behringer UCA202) (MME, 2ch)', '01:05:20');
-    logLine('ok', 'Match: Pink Floyd \u2014 Time (99%, Side A)', '01:06:48');
-    logLine('ok', 'Scrobble submitted to Last.fm (Total: ' + groupInt(state.total) + ')', '01:07:30');
-
-    // Listening controls
-    $('btnStart').addEventListener('click', startListening);
-    $('btnStopListen').addEventListener('click', stopListening);
-    $('btnSample').addEventListener('click', sampleNow);
-    $('btnSync').addEventListener('click', syncDiscogs);
-    $('btnRefresh').addEventListener('click', function () {
-      logLine('ok', 'Audio devices refreshed: ' + $('inputSelect').options.length + ' inputs found');
-    });
-    $('inputSelect').addEventListener('change', function (e) {
-      logLine('ok', 'Audio input: ' + e.target.selectedOptions[0].textContent);
-    });
-
-    // Side tabs (A / B / C / D); arrow keys move between sides that exist.
-    SIDE_LETTERS.forEach(function (s) {
-      $('tab' + s).addEventListener('click', function () { setSide(s); });
-    });
-    document.querySelector('.tabs').addEventListener('keydown', function (e) {
-      var d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
-      if (!d) { return; }
-      var i = SIDE_LETTERS.indexOf(state.side) + d;
-      while (i >= 0 && i < SIDE_LETTERS.length && !hasSide(state.rec, SIDE_LETTERS[i])) { i += d; }
-      if (i >= 0 && i < SIDE_LETTERS.length) {
-        setSide(SIDE_LETTERS[i]);
-        $('tab' + SIDE_LETTERS[i]).focus();
-      }
-    });
-
-    // Link buttons under the tracklist (mock actions)
-    $('lnkInfo').addEventListener('click', function () {
-      logLine('ok', 'Opening release info: ' + state.rec.artist + ' \u2014 ' + state.rec.title + ' (' + state.rec.catno + ')');
-    });
-    $('lnkMatch').addEventListener('click', function () {
-      logLine('info', 'Manual match: double-click a track in the list to confirm it');
-    });
-    $('lnkLastfm').addEventListener('click', function () {
-      logLine('ok', 'Opening Last.fm profile (mock)');
-    });
-    $('discogsLink').addEventListener('click', function () {
-      logLine('ok', 'Opening Discogs release page for ' + state.rec.title);
-    });
-
-    // Skin dropdown + log strip
-    $('btnFollow').addEventListener('click', followNow);
-    $('skinSelect').addEventListener('change', function (e) { setSkin(e.target.value); });
-    $('logToggle').addEventListener('click', function () { setLogOpen($('logPanel').hidden); });
-
-    // Missing Records modal
-    $('missingBtn').addEventListener('click', openMissing);
-    $('missingClose').addEventListener('click', closeMissing);
-    $('missingDone').addEventListener('click', closeMissing);
-    $('missingSearch').addEventListener('click', function () {
-      var m = missing[missingSel];
-      if (m) { logLine('ok', 'Searching Discogs for ' + m.artist + ' \u2014 ' + m.title + ' (mock)'); }
-    });
-    $('missingDismiss').addEventListener('click', function () {
-      if (missingSel === null) { return; }
-      var m = missing.splice(missingSel, 1)[0];
-      missingSel = null;
-      renderMissing();
-      logLine('warn', 'Dismissed: ' + m.artist + ' \u2014 ' + m.title);
-    });
-    $('missingDlg').addEventListener('click', function (e) {
-      if (e.target === e.currentTarget) { closeMissing(); } // backdrop click
-    });
-
-    // Settings modal + Buy Me a Coffee
-    $('btnSettings').addEventListener('click', openSettings);
-    $('settingsClose').addEventListener('click', closeSettings);
-    $('settingsCancel').addEventListener('click', closeSettings);
-    // Link buttons mirror the Tk Settings window. A browser cannot open folders or run the Last.fm auth flow.
-    $('btnGetLfmSession').addEventListener('click', function () {
-      logLine('info', 'Preview: the desktop app opens Last.fm to authorize, then fetches the session key');
-    });
-    $('btnGetLbToken').addEventListener('click', function () {
-      logLine('ok', 'Opening ListenBrainz settings page');
-    });
-    $('btnGetDiscogsToken').addEventListener('click', function () {
-      logLine('ok', 'Opening Discogs developer settings page');
-    });
-    $('btnOpenDataFolder').addEventListener('click', function () {
-      logLine('info', 'Preview: the desktop app opens %APPDATA%\\VinylSpin in Explorer');
-    });
-    $('settingsForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      logLine('ok', 'Settings saved (preview only, nothing stored)');
-      closeSettings();
-    });
-    $('settingsDlg').addEventListener('click', function (e) {
-      if (e.target === e.currentTarget) { closeSettings(); } // backdrop click
-    });
-    $('btnCoffee').addEventListener('click', function () {
-      logLine('ok', 'Opening Buy Me a Coffee page');
-    });
-
-    window.addEventListener('resize', resizeCanvases);
-    if (typeof ResizeObserver === 'function') {
-      // Keeps the meter sharp when the card changes size without a window resize
-      // (log panel toggle, layout wrap, browser zoom).
-      new ResizeObserver(resizeCanvases).observe($('wave'));
-    }
-    drawArt();
+    bind();
+    window.VinylBridge = { onEvent: onEvent };
+    setStatus('idle');
     resizeCanvases();
     requestAnimationFrame(frame);
+
+    if (window.pywebview && window.pywebview.api) { start(window.pywebview.api); }
+    else {
+      window.addEventListener('pywebviewready', function () { start(window.pywebview.api); });
+      // Plain browser (layout review only): no backend arrives, so use the mock.
+      setTimeout(function () { if (!bridge) { start(window.VinylMock.create(onEvent)); } }, 600);
+    }
   }
+
+  /* ---------- Browser-only mock (never used inside the desktop app) ---------- */
+  window.VinylMock = {
+    create: function (emit) {
+      var tl = { release_id: 1, artist: 'Pink Floyd', title: 'The Dark Side of the Moon', year: 1973, sides: ['Side A', 'Side B'], tracks: [] };
+      [['Speak to Me / Breathe', 'A'], ['On the Run', 'A'], ['Time', 'A'], ['The Great Gig in the Sky', 'A'],
+       ['Money', 'B'], ['Us and Them', 'B'], ['Any Colour You Like', 'B'], ['Brain Damage', 'B'], ['Eclipse', 'B']].forEach(function (r, i) {
+        tl.tracks.push({ i: i, side: 'Side ' + r[1], pos: r[1] + (i < 4 ? i + 1 : i - 3), title: r[0] });
+      });
+      var status = 'idle';
+      var level = FLAT_DB;
+      setInterval(function () { level = status === 'listening' ? -30 + Math.random() * 14 : FLAT_DB; }, 80);
+      function svc() { var on = status === 'listening'; return { lastfm: { on: true, text: 'Last.fm: Scrobbling' }, listenbrainz: { on: true, text: 'ListenBrainz: Scrobbling' }, discord: { on: on, text: on ? 'Discord RPC: Active' : 'Discord RPC: Idle' } }; }
+      function ok() { return { ok: true }; }
+      return {
+        ready: function () { return { inputs: { items: [{ id: '2', label: '[2] Line In (Behringer UCA202) (MME, 2ch)', group: 'Line-In' }, { id: '1', label: '[1] Microphone Array (MME, 2ch)', group: 'Microphone' }], selected: '2' }, status: status, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
+        refresh_inputs: function () { return this.ready().inputs; },
+        select_input: ok,
+        start_listening: function () { status = 'listening'; emit({ event: 'status', data: { state: status } }); emit({ event: 'services', data: svc() }); return ok(); },
+        stop_listening: function () { status = 'idle'; emit({ event: 'status', data: { state: status } }); emit({ event: 'services', data: svc() }); return ok(); },
+        sample_now: function () {
+          emit({ event: 'tracklist', data: { tracklist: tl } });
+          emit({ event: 'now', data: { artist: tl.artist, track: 'Money', album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'shazam', track_index: 4, side: 'Side B' } });
+          return ok();
+        },
+        manual_match: function (i) { emit({ event: 'now', data: { artist: tl.artist, track: tl.tracks[i].title, album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'manual', track_index: i, side: tl.tracks[i].side } }); emit({ event: 'scrobbled', data: { release_id: 1, track_index: i } }); return ok(); },
+        sync_discogs: function () { emit({ event: 'sync', data: { running: true, current: 3, total: 10, label: 'Fetching tracklists' } }); setTimeout(function () { emit({ event: 'sync', data: { running: false, count: 144, username: 'mock' } }); }, 1500); return ok(); },
+        get_level: function () { return level; },
+        get_missing_records: function () { return [{ key: 'a', artist: 'Radiohead', album: 'OK Computer', track: 'Airbag', first_spun: '' }]; },
+        remove_missing_records: function () { return { ok: true, removed: 1, rows: [] }; },
+        get_settings: function () { return { values: { RECORD_SECONDS: '12', LISTEN_INTERVAL_SEC: '15', SCROBBLE_COOLDOWN_SEC: '240', DISCORD_APP_ID: '1' }, secrets: { DISCOGS_TOKEN: true } }; },
+        save_settings: ok, open_url: ok, open_data_folder: ok, open_lastfm_profile: ok, search_discogs: ok,
+        lastfm_begin_auth: ok, lastfm_finish_auth: function () { return { ok: true, session_key: 'mock-session-key' }; }
+      };
+    }
+  };
 
   init();
 })();
