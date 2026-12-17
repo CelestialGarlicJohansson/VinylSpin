@@ -135,3 +135,29 @@ class SessionState:
         """The user clicked a track in the tracklist: it is confirmed and locks the release."""
         with self._lock:
             self._commit(track_key, artist, release_id, "manual")
+
+
+def observe_detection(
+    session: SessionState,
+    track_key: str,
+    artist: str,
+    match: dict | None,
+    source: str | None,
+    now: float | None = None,
+) -> Decision:
+    """Gate a detection on the Discogs collection before it reaches the session.
+
+    Only Discogs-matched tracks can be confirmed here. Anything else (no collection match, an
+    album-only match, or a LocalFP guess) is reported as ``reason="not_in_discogs"``, never confirmed,
+    and breaks the consecutive-hit chain. The caller must not scrobble, log, or learn from it.
+    """
+    if not is_discogs_confirmed(match, source):
+        session.observe_miss()
+        return Decision(False, False, "not_in_discogs", 0)
+    return session.observe(
+        track_key,
+        artist,
+        discogs_confirmed=True,
+        release_id=match.get("id"),
+        now=now,
+    )

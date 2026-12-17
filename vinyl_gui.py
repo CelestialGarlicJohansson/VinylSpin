@@ -23,7 +23,7 @@ from pypresence import ActivityType, AioPresence, StatusDisplayType
 from scipy.io.wavfile import write as write_wav
 from shazamio import Shazam
 
-from vinyl_session import SessionState, is_discogs_confirmed
+from vinyl_session import SessionState, observe_detection
 
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
@@ -1762,14 +1762,24 @@ class VinylScrobblerGUI:
                     resolved_track = (match.get("matched_track") if match else "") or detected["title"]
                     track_key = make_track_key(detected["artist"], resolved_track)
 
-                    decision = self.session.observe(
-                        track_key,
-                        detected["artist"],
-                        discogs_confirmed=is_discogs_confirmed(match, detected.get("source")),
-                        release_id=match.get("id") if match else None,
-                        now=now,
+                    decision = observe_detection(
+                        self.session, track_key, detected["artist"], match, detected.get("source"), now
                     )
-                    if not decision.confirmed:
+                    if decision.reason == "not_in_discogs":
+                        # Pending/unmatched: no scrobble, Discord update, Missing Records entry, or LocalFP save.
+                        self.log(
+                            f"[Pending] '{detected['artist']} - {resolved_track}' is not in your Discogs "
+                            "collection — not scrobbled or logged. Pick the track in the tracklist if it is yours."
+                        )
+                        self.root.after(
+                            0,
+                            lambda t=f"{detected['artist']} - {resolved_track}": (
+                                self.track_var.set(t),
+                                self.pressing_var.set("Unmatched"),
+                                self.discogs_var.set("Not in Discogs collection (pending)"),
+                            ),
+                        )
+                    elif not decision.confirmed:
                         self.log(
                             f"[Recognize] Unconfirmed '{detected['artist']} - {resolved_track}' "
                             f"({detected.get('source', 'unknown')}) — {decision.hits}/{decision.required} "
@@ -1781,20 +1791,11 @@ class VinylScrobblerGUI:
 
                     # Side effects (missing-record log, tracklist/lock, LocalFP, Discord, scrobble) run only
                     # for a confirmed detection that differs from the last confirmed track.
-                    if decision.is_new:
-                        if match:
-                            pressing_info = match["clean_format_str"]
-                            art_url = match["cover_image"] or detected["cover"]
-                            album_display = match["title"]
-                            discogs_status = "In Discogs Collection"
-                        else:
-                            pressing_info = "Uncataloged Vinyl"
-                            art_url = detected["cover"]
-                            album_display = detected["album"] or resolved_track
-                            discogs_status = "Not in Discogs (Logged)"
-                            log_missing_record(
-                                detected["artist"], detected["album"], resolved_track, log_fn=self.log
-                            )
+                    if decision.is_new:  # Always a Discogs-matched track (see observe_detection).
+                        pressing_info = match["clean_format_str"]
+                        art_url = match["cover_image"] or detected["cover"]
+                        album_display = match["title"]
+                        discogs_status = "In Discogs Collection"
 
                         self.set_active_album_tracklist(match)
 

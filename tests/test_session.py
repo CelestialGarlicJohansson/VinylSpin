@@ -10,6 +10,7 @@ from vinyl_session import (  # noqa: E402
     REQUIRED_HITS,
     SessionState,
     is_discogs_confirmed,
+    observe_detection,
 )
 
 WINDOW = 54.0  # 2 * (15 + 12), the app defaults
@@ -302,6 +303,69 @@ class AlbumLockTests(unittest.TestCase):
         d = self.s.observe("s::skit", "S", discogs_confirmed=False, now=30 + WINDOW + 1)
         self.assertFalse(d.confirmed)
         self.assertEqual(d.hits, 1)
+
+
+class NonDiscogsBlockTests(unittest.TestCase):
+    """Matches not in the Discogs collection must never confirm, scrobble, log, or learn."""
+
+    HALL_NASH = {"id": 22896725, "matched_track": "Intro"}
+
+    def setUp(self):
+        self.s = SessionState(WINDOW)
+
+    def test_unmatched_track_never_confirms_even_after_many_hits(self):
+        for t in (0, 15, 30, 45, 60):
+            d = observe_detection(self.s, "pbp::nwo", "Project Baby Pop", None, "shazam", now=t)
+            self.assertFalse(d.confirmed)
+            self.assertFalse(d.is_new)
+            self.assertEqual(d.reason, "not_in_discogs")
+
+    def test_two_consecutive_unmatched_hits_do_not_scrobble(self):
+        # The exact failure: Shazam returns the Hall & Nash intro as a non-Discogs track twice in a row.
+        observe_detection(self.s, "pbp::nwo", "Project Baby Pop", None, "shazam", now=0)
+        d = observe_detection(self.s, "pbp::nwo", "Project Baby Pop", None, "shazam", now=15)
+        self.assertFalse(d.confirmed)
+        self.assertFalse(d.is_new)
+        self.assertEqual(self.s.last_track_key, "")
+        self.assertEqual(self.s.lock_release_id, None)
+
+    def test_album_only_match_without_track_title_is_blocked(self):
+        d = observe_detection(
+            self.s, "hn::x", "Hall & Nash", {"id": 1, "matched_track": ""}, "shazam", now=0
+        )
+        self.assertFalse(d.is_new)
+        self.assertEqual(d.reason, "not_in_discogs")
+
+    def test_local_fp_guess_is_blocked_even_with_collection_match(self):
+        for t in (0, 15, 30):
+            d = observe_detection(
+                self.s, "hn::intro", "Hall & Nash", self.HALL_NASH, "local_fp", now=t
+            )
+            self.assertFalse(d.is_new)
+            self.assertEqual(d.reason, "not_in_discogs")
+
+    def test_unmatched_hit_clears_a_pending_candidate(self):
+        # A non-Discogs sample between two Discogs hits must break the consecutive chain.
+        other = {"id": 2, "matched_track": "Loganberry"}
+        self.s.confirm_manual("hn::intro", "Hall & Nash", release_id=22896725)
+        self.assertFalse(observe_detection(self.s, "a::x", "A", other, "shazam", now=0).confirmed)
+        observe_detection(self.s, "pbp::nwo", "Project Baby Pop", None, "shazam", now=15)
+        self.assertEqual(self.s.pending_count, 0)
+        d = observe_detection(self.s, "a::x", "A", other, "shazam", now=30)
+        self.assertFalse(d.confirmed)
+        self.assertEqual(d.hits, 1)
+
+    def test_discogs_matched_track_confirms_instantly_and_is_new(self):
+        d = observe_detection(self.s, "hn::intro", "Hall & Nash", self.HALL_NASH, "shazam", now=0)
+        self.assertTrue(d.confirmed and d.is_new)
+        self.assertEqual(d.reason, "discogs")
+        self.assertEqual(self.s.lock_release_id, 22896725)
+
+    def test_manual_click_still_confirms_after_unmatched_detection(self):
+        observe_detection(self.s, "pbp::nwo", "Project Baby Pop", None, "shazam", now=0)
+        self.s.confirm_manual("hn::intro", "Hall & Nash", release_id=22896725)
+        self.assertEqual(self.s.last_track_key, "hn::intro")
+        self.assertEqual(self.s.lock_source, "manual")
 
 
 if __name__ == "__main__":
