@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import hashlib
 import json
 import math
@@ -22,12 +23,17 @@ from pypresence import ActivityType, AioPresence, StatusDisplayType
 from scipy.io.wavfile import write as write_wav
 from shazamio import Shazam
 
+from vinyl_session import SessionState, is_discogs_confirmed
+
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 SILENCE_RMS_THRESHOLD = 0.0025  # ~ -52.0 dBFS; preserves quiet line-in passages while skipping dead air
 SILENCE_SLEEP_SECONDS = 2.0  # Fast wake-up poll when needle is up / silent
 WAKE_PROBE_SECONDS = 0.6     # Quick RMS probe before full capture
-LOCAL_FP_SIMILARITY_THRESHOLD = 0.92
+LOCAL_FP_SIMILARITY_THRESHOLD = 0.80  # Cosine of MEAN-CENTERED vectors (raw cosine is ~all spectral tilt; 0.92 raw was meaningless)
+LOCAL_FP_MARGIN = 0.05  # Best key must beat the second-best distinct key by this much
+LOCAL_FP_MIN_KEYS = 5  # Mean-centering needs a few distinct tracks to be meaningful; fewer -> no local match
+MANUAL_FP_MAX_AGE_SEC = 20.0  # A manual tracklist click may only learn from a fingerprint this fresh
 MAX_LOCAL_FINGERPRINTS = 600
 TRACKS_SCHEMA_VERSION = 2  # Bump to force an automatic tracklist refetch (v2 = stores Discogs `position` codes)
 
@@ -232,6 +238,98 @@ def extract_spectral_fingerprint(samples: np.ndarray, sample_rate: int = 44100, 
     return [round(float(x), 6) for x in (mean_vec / norm)]
 
 
+def _unit_vector(vec) -> np.ndarray | None:
+    """L2-normalised float64 copy of ``vec``; None if it is not a usable numeric vector."""
+    if not isinstance(vec, (list, tuple, np.ndarray)) or len(vec) == 0:
+        return None
+    try:
+        arr = np.asarray(vec, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    norm = float(np.linalg.norm(arr))
+    if not np.isfinite(norm) or norm <= 1e-8:
+        return None
+    return arr / norm
+
+
+def _load_fingerprint_entries() -> list[dict]:
+    if not LOCAL_FINGERPRINTS_FILE.exists():
+        return []
+    try:
+        with LOCAL_FINGERPRINTS_FILE.open("r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except Exception:
+        return []
+    return [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+
+
+def upsert_fingerprint_entry(
+    entries: list[dict],
+    fingerprint: list[float],
+    artist: str,
+    track: str,
+    album: str = "",
+    cover: str = "",
+    *,
+    source: str = "shazam",
+    release_id=None,
+    now_iso: str = "",
+) -> list[dict]:
+    """Pure: return ``entries`` with exactly one entry for this track key (merging legacy duplicates).
+
+    The stored vector is a running mean of the unit vectors seen for the key (existing weight capped at
+    5 hits so the entry can still adapt). The merged entry moves to the end so the oldest are evicted first.
+    """
+    new_vec = _unit_vector(fingerprint)
+    if new_vec is None or not artist or not track:
+        return entries
+
+    t_key = make_track_key(artist, track)
+    others = [e for e in entries if e.get("key") != t_key]
+    same = [e for e in entries if e.get("key") == t_key]
+
+    total = new_vec.copy()
+    hits = 1
+    created_at = now_iso
+    old_album, old_cover, old_source, old_release = "", "", "", None
+    for item in same:
+        old_vec = _unit_vector(item.get("vector"))
+        item_hits = item.get("hits")
+        item_hits = item_hits if isinstance(item_hits, int) and item_hits > 0 else 1
+        hits += item_hits
+        stamp = item.get("created_at") or item.get("updated_at") or ""
+        if stamp and (not created_at or stamp < created_at):
+            created_at = stamp
+        old_album = item.get("album") or old_album
+        old_cover = item.get("cover") or old_cover
+        old_source = item.get("source") or old_source
+        old_release = item.get("release_id") if item.get("release_id") is not None else old_release
+        if old_vec is not None and old_vec.size == new_vec.size:
+            total += old_vec * min(item_hits, 5)
+
+    merged_vec = _unit_vector(total)
+    if merged_vec is None:
+        merged_vec = new_vec
+    merged = {
+        "key": t_key,
+        "artist": artist,
+        "track": track,
+        "album": album or old_album,
+        "cover": cover or old_cover,
+        "vector": [round(float(x), 6) for x in merged_vec],
+        "confirmed": True,
+        "source": old_source or source,
+        "release_id": release_id if release_id is not None else old_release,
+        "hits": hits,
+        "created_at": created_at,
+        "updated_at": now_iso,
+    }
+    result = others + [merged]
+    if len(result) > MAX_LOCAL_FINGERPRINTS:
+        result = result[-MAX_LOCAL_FINGERPRINTS:]
+    return result
+
+
 def save_local_fingerprint(
     fingerprint: list[float],
     artist: str,
@@ -239,90 +337,148 @@ def save_local_fingerprint(
     album: str = "",
     cover: str = "",
     log_fn=print,
-) -> None:
+    *,
+    source: str = "shazam",
+    release_id=None,
+    confirmed: bool = False,
+) -> bool:
+    """Upsert one CONFIRMED signature. Returns True if written.
+
+    ``confirmed`` must be passed explicitly as True (a confirmed detection's confirming sample, or a
+    manual click on a fresh sample). Signatures learned from LocalFP matches are never stored.
+    """
+    if not confirmed or source == "local_fp":
+        return False
     if not fingerprint or not artist or not track:
-        return
+        return False
 
     with _FP_LOCK:
-        entries: list[dict] = []
-        if LOCAL_FINGERPRINTS_FILE.exists():
-            try:
-                with LOCAL_FINGERPRINTS_FILE.open("r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, list):
-                        entries = loaded
-            except Exception:
-                entries = []
-
-        t_key = make_track_key(artist, track)
-        entries.append(
-            {
-                "key": t_key,
-                "artist": artist,
-                "track": track,
-                "album": album,
-                "cover": cover,
-                "vector": fingerprint,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
+        entries = _load_fingerprint_entries()
+        updated = upsert_fingerprint_entry(
+            entries,
+            fingerprint,
+            artist,
+            track,
+            album,
+            cover,
+            source=source,
+            release_id=release_id,
+            now_iso=datetime.now(timezone.utc).isoformat(),
         )
-        if len(entries) > MAX_LOCAL_FINGERPRINTS:
-            entries = entries[-MAX_LOCAL_FINGERPRINTS:]
+        if updated is entries:
+            return False
+        tmp_path = LOCAL_FINGERPRINTS_FILE.with_suffix(".json.tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump(updated, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, LOCAL_FINGERPRINTS_FILE)
+    log_fn(f"[LocalFP] Learned signature for '{artist} - {track}' ({len(updated)} total, source={source}).")
+    return True
 
-        with LOCAL_FINGERPRINTS_FILE.open("w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2, ensure_ascii=False)
-        log_fn(f"[LocalFP] Learned signature for '{artist} - {track}' ({len(entries)} total).")
+
+def fresh_manual_fingerprint(
+    fingerprint: list[float], fingerprint_ts: float, now: float, max_age_sec: float = MANUAL_FP_MAX_AGE_SEC
+) -> list[float]:
+    """Copy of ``fingerprint`` if it is recent enough to represent a manually clicked track, else []."""
+    if not fingerprint or fingerprint_ts <= 0 or (now - fingerprint_ts) > max_age_sec:
+        return []
+    return list(fingerprint)
+
+
+def rank_local_fingerprint(
+    fingerprint: list[float],
+    entries: list[dict],
+    threshold: float = LOCAL_FP_SIMILARITY_THRESHOLD,
+    margin: float = LOCAL_FP_MARGIN,
+    min_keys: int = LOCAL_FP_MIN_KEYS,
+) -> tuple[dict | None, float, float]:
+    """Pure matcher. Returns (best entry or None, best score, second-best score).
+
+    Entries are grouped by track key (duplicates averaged), vectors are mean-centered across keys so the
+    shared spectral tilt cancels, and the best key must reach ``threshold`` AND beat the second-best
+    distinct key by ``margin``. Entries explicitly marked ``confirmed: false`` are ignored; legacy entries
+    without provenance are still used.
+    """
+    query = _unit_vector(fingerprint)
+    if query is None:
+        return None, -1.0, -1.0
+
+    groups: dict[str, list[tuple[dict, np.ndarray]]] = {}
+    for item in entries:
+        if not isinstance(item, dict) or item.get("confirmed") is False:
+            continue
+        vec = _unit_vector(item.get("vector"))
+        if vec is None or vec.size != query.size:
+            continue
+        key = item.get("key") or make_track_key(item.get("artist", ""), item.get("track", ""))
+        if not key:
+            continue
+        groups.setdefault(key, []).append((item, vec))
+    if len(groups) < max(2, min_keys):
+        return None, -1.0, -1.0
+
+    keys = list(groups)
+    key_vecs = []
+    for key in keys:
+        mean_vec = _unit_vector(np.mean([v for _, v in groups[key]], axis=0))
+        key_vecs.append(mean_vec if mean_vec is not None else groups[key][-1][1])
+    mu = np.mean(np.stack(key_vecs, axis=0), axis=0)
+
+    q_c = query - mu
+    q_norm = float(np.linalg.norm(q_c))
+    if q_norm <= 1e-8:
+        return None, -1.0, -1.0
+    q_c = q_c / q_norm
+
+    scored: list[tuple[float, str]] = []
+    for key, kv in zip(keys, key_vecs):
+        c = kv - mu
+        c_norm = float(np.linalg.norm(c))
+        if c_norm <= 1e-8:
+            continue
+        scored.append((float(np.dot(q_c, c / c_norm)), key))
+    if len(scored) < 2:
+        return None, -1.0, -1.0
+
+    scored.sort(key=lambda s: s[0], reverse=True)
+    best_score, best_key = scored[0]
+    second_score = scored[1][0]
+    if best_score < threshold or (best_score - second_score) < margin:
+        return None, best_score, second_score
+    return groups[best_key][-1][0], best_score, second_score
 
 
 def match_local_fingerprint(
     fingerprint: list[float],
     threshold: float = LOCAL_FP_SIMILARITY_THRESHOLD,
     log_fn=print,
+    margin: float = LOCAL_FP_MARGIN,
 ) -> dict | None:
-    if not fingerprint or not LOCAL_FINGERPRINTS_FILE.exists():
+    if not fingerprint:
         return None
-
     with _FP_LOCK:
-        try:
-            with LOCAL_FINGERPRINTS_FILE.open("r", encoding="utf-8") as f:
-                entries = json.load(f)
-        except Exception:
-            return None
-
-    if not isinstance(entries, list) or not entries:
+        entries = _load_fingerprint_entries()
+    if not entries:
         return None
 
-    query = np.asarray(fingerprint, dtype=np.float32)
-    q_norm = float(np.linalg.norm(query))
-    if q_norm <= 1e-8:
+    best_entry, best_score, second_score = rank_local_fingerprint(fingerprint, entries, threshold, margin)
+    if best_entry is None:
         return None
-    query = query / q_norm
 
-    best_score = -1.0
-    best_entry: dict | None = None
-    for item in entries:
-        vec_raw = item.get("vector")
-        if not isinstance(vec_raw, list) or len(vec_raw) != query.size:
-            continue
-        vec = np.asarray(vec_raw, dtype=np.float32)
-        v_norm = float(np.linalg.norm(vec))
-        if v_norm <= 1e-8:
-            continue
-        score = float(np.dot(query, vec / v_norm))
-        if score > best_score:
-            best_score = score
-            best_entry = item
-
-    if best_entry and best_score >= threshold:
-        artist = best_entry.get("artist", "")
-        track = best_entry.get("track", "")
-        album = best_entry.get("album", "")
-        cover = best_entry.get("cover", "")
-        log_fn(f"[LocalFP] Matched '{artist} - {track}' (similarity {best_score:.3f}).")
-        return {"title": track, "artist": artist, "album": album, "cover": cover, "source": "local_fp"}
-
-    return None
-
+    artist = best_entry.get("artist", "")
+    track = best_entry.get("track", "")
+    log_fn(
+        f"[LocalFP] Candidate '{artist} - {track}' (centered similarity {best_score:.3f}, "
+        f"margin {best_score - second_score:.3f}); needs 2 consecutive hits."
+    )
+    return {
+        "title": track,
+        "artist": artist,
+        "album": best_entry.get("album", ""),
+        "cover": best_entry.get("cover", ""),
+        "source": "local_fp",
+        "release_id": best_entry.get("release_id"),
+        "score": best_score,
+    }
 
 def format_pressing_display(raw_format: str) -> str:
     skip_tags = {"Album", "Reissue", "Repress", "Stereo", "Single Sided"}
@@ -699,7 +855,46 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
     return releases
 
 
-def match_collection(artist: str, album: str, track: str, collection: list[dict]) -> dict | None:
+MIN_LOOSE_TRACK_MATCH_CHARS = 3
+
+
+def _track_title_matches(n_track: str, n_entry: str) -> bool:
+    """Equal titles, or one title contained in the other on WORD boundaries (not raw substrings)."""
+    if not n_track or not n_entry:
+        return False
+    if n_track == n_entry:
+        return True
+    shorter, longer = sorted((n_track, n_entry), key=len)
+    if len(shorter) < MIN_LOOSE_TRACK_MATCH_CHARS:
+        return False
+    return f" {shorter} " in f" {longer} "
+
+
+def _find_matched_track(n_track: str, entries: list[dict[str, str]]) -> str:
+    """Original title of the best track entry: an exact normalized match beats a loose one."""
+    if not n_track:
+        return ""
+    for entry in entries:
+        if entry["norm"] == n_track:
+            return entry["title"]
+    for entry in entries:
+        if _track_title_matches(n_track, entry["norm"]):
+            return entry["title"]
+    return ""
+
+
+def match_collection(
+    artist: str,
+    album: str,
+    track: str,
+    collection: list[dict],
+    prefer_release_id: int | str | None = None,
+) -> dict | None:
+    """Match a detection against the cached collection.
+
+    ``prefer_release_id`` is the active (locked) release: when it is among the candidates it wins over
+    other candidates, and an exact track-title hit inside it beats an album match to another release.
+    """
     if not collection:
         return None
 
@@ -709,6 +904,12 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
     artist_releases = [r for r in collection if artists_match(artist, r.get("artist", ""))]
     if not artist_releases:
         return None
+
+    def is_preferred(r: dict) -> bool:
+        return prefer_release_id is not None and str(r.get("id")) == str(prefer_release_id)
+
+    def track_entries(r: dict) -> list[dict[str, str]]:
+        return _extract_track_entries(r.get("tracks", []), matchable_only=True)
 
     matches: list[dict] = []
 
@@ -720,29 +921,30 @@ def match_collection(artist: str, album: str, track: str, collection: list[dict]
             and (n_album == r["norm_title"] or n_album in r["norm_title"] or r["norm_title"] in n_album)
         ]
 
+    # Lock bias: the active release owns an exact-titled track, so keep the match there even if the
+    # recognized album name points somewhere else (single/reissue/sample-heavy attribution).
+    if n_track and not any(is_preferred(r) for r in matches):
+        locked = [r for r in artist_releases if is_preferred(r)]
+        if locked and any(e["norm"] == n_track for e in track_entries(locked[0])):
+            matches = locked
+
     if not matches and n_track:
         matches = [
             r
             for r in artist_releases
-            if any(
-                n_track == entry["norm"] or n_track in entry["norm"] or entry["norm"] in n_track
-                for entry in _extract_track_entries(r.get("tracks", []), matchable_only=True)
-            )
+            if any(_track_title_matches(n_track, entry["norm"]) for entry in track_entries(r))
         ]
 
     if matches:
+        matches = sorted(matches, key=lambda r: 0 if is_preferred(r) else 1)  # Stable: keeps collection order.
         match = matches[0].copy()
         match["clean_format_str"] = format_pressing_display(match["format_str"])
-        if len(matches) > 1:
-            match["clean_format_str"] += f" ({len(matches)} copies owned)"
+        # "Copies owned" = other releases with the SAME album title, never loose track/album look-alikes.
+        copies = [r for r in matches if r.get("norm_title") == match.get("norm_title")]
+        if len(copies) > 1:
+            match["clean_format_str"] += f" ({len(copies)} copies owned)"
 
-        matched_track_title = ""
-        if n_track:
-            for entry in _extract_track_entries(match.get("tracks", []), matchable_only=True):
-                if n_track == entry["norm"] or n_track in entry["norm"] or entry["norm"] in n_track:
-                    matched_track_title = entry["title"]
-                    break
-        match["matched_track"] = matched_track_title
+        match["matched_track"] = _find_matched_track(n_track, track_entries(match))
         return match
     return None
 
@@ -914,6 +1116,7 @@ class VinylScrobblerGUI:
         self.tracklist_expanded = False
         self.latest_fingerprint: list[float] = []
         self.latest_fingerprint_ts: float = 0.0
+        self.session = SessionState(2 * (LISTEN_INTERVAL_SEC + RECORD_SECONDS))
         self._rpc_queue: list[dict] = []
         self._rpc_queue_lock = threading.Lock()
 
@@ -1116,6 +1319,7 @@ class VinylScrobblerGUI:
         now = time.time()
         ts_int = int(now)
         track_key = make_track_key(artist, track_title)
+        self.session.confirm_manual(track_key, artist, match.get("id"))  # A click is a confirmation and sets the lock.
         server_line = f"{artist} - {track_title} - Vinyl"
         side_tag = f" • {side_label}" if side_label else ""
 
@@ -1136,7 +1340,8 @@ class VinylScrobblerGUI:
             rpc_kwargs["large_image"] = cover_url
         self._queue_rpc_update(rpc_kwargs)
 
-        fp_copy = list(self.latest_fingerprint) if (now - self.latest_fingerprint_ts) <= 90 else []
+        fp_copy = fresh_manual_fingerprint(self.latest_fingerprint, self.latest_fingerprint_ts, now)
+        release_id = match.get("id")
 
         def _send():
             if fp_copy:
@@ -1147,6 +1352,9 @@ class VinylScrobblerGUI:
                     album=album_display,
                     cover=cover_url,
                     log_fn=self.log,
+                    source="manual",
+                    release_id=release_id,
+                    confirmed=True,
                 )
 
             in_cooldown, remaining = is_in_cooldown(track_key, SCROBBLE_COOLDOWN_SEC, now)
@@ -1505,11 +1713,9 @@ class VinylScrobblerGUI:
     async def _listen_loop(self, dev_idx: int | None) -> None:
         shazam = Shazam()
         rpc = None
-        last_track_key = ""
-        last_artist_norm = ""
-        pending_track_key = ""
         last_detected_ts = 0.0
         presence_active = False
+        self.session.reset()  # Every Start begins a fresh session.
 
         try:
             rpc = await connect_discord_rpc(DISCORD_APP_ID, log_fn=self.log)
@@ -1547,35 +1753,35 @@ class VinylScrobblerGUI:
                 if detected and detected["title"]:
                     last_detected_ts = now
                     match = match_collection(
-                        detected["artist"], detected["album"], detected["title"], self.collection
+                        detected["artist"],
+                        detected["album"],
+                        detected["title"],
+                        self.collection,
+                        prefer_release_id=self.session.lock_release_id,
                     )
                     resolved_track = (match.get("matched_track") if match else "") or detected["title"]
                     track_key = make_track_key(detected["artist"], resolved_track)
 
-                    same_active_artist = bool(last_artist_norm) and artists_match(
-                        detected["artist"], last_artist_norm
+                    decision = self.session.observe(
+                        track_key,
+                        detected["artist"],
+                        discogs_confirmed=is_discogs_confirmed(match, detected.get("source")),
+                        release_id=match.get("id") if match else None,
+                        now=now,
                     )
-                    if track_key != last_track_key and last_track_key and not same_active_artist and not match:
-                        if pending_track_key != track_key:
-                            pending_track_key = track_key
-                            self.log(
-                                f"[Recognize] Unconfirmed shift to '{detected['artist']} - {resolved_track}' — waiting for 2nd sample."
-                            )
-                            self.wake_event.clear()
-                            for _ in range(LISTEN_INTERVAL_SEC):
-                                if self.stop_event.is_set() or self.wake_event.is_set():
-                                    break
-                                if await self._flush_queued_rpc(rpc):
-                                    presence_active = True
-                                await asyncio.sleep(1)
-                            continue
+                    if not decision.confirmed:
+                        self.log(
+                            f"[Recognize] Unconfirmed '{detected['artist']} - {resolved_track}' "
+                            f"({detected.get('source', 'unknown')}) — {decision.hits}/{decision.required} "
+                            f"matching samples"
+                            + (" (leaving the active album)." if self.session.is_leaving_lock(
+                                match.get("id") if match else None
+                            ) else ".")
+                        )
 
-                    pending_track_key = ""
-
-                    if track_key != last_track_key:
-                        last_track_key = track_key
-                        last_artist_norm = detected["artist"]
-
+                    # Side effects (missing-record log, tracklist/lock, LocalFP, Discord, scrobble) run only
+                    # for a confirmed detection that differs from the last confirmed track.
+                    if decision.is_new:
                         if match:
                             pressing_info = match["clean_format_str"]
                             art_url = match["cover_image"] or detected["cover"]
@@ -1592,15 +1798,21 @@ class VinylScrobblerGUI:
 
                         self.set_active_album_tracklist(match)
 
+                        # decision.is_new is the CONFIRMING sample: the only one LocalFP may learn from.
                         if fingerprint and detected.get("source") != "local_fp":
                             await asyncio.to_thread(
-                                save_local_fingerprint,
-                                fingerprint,
-                                detected["artist"],
-                                resolved_track,
-                                album_display,
-                                art_url,
-                                self.log,
+                                functools.partial(
+                                    save_local_fingerprint,
+                                    fingerprint,
+                                    detected["artist"],
+                                    resolved_track,
+                                    album_display,
+                                    art_url,
+                                    self.log,
+                                    source=detected.get("source") or "shazam",
+                                    release_id=match.get("id") if match else None,
+                                    confirmed=decision.confirmed,
+                                )
                             )
 
                         server_line = f"{detected['artist']} - {resolved_track} - Vinyl"
@@ -1652,12 +1864,11 @@ class VinylScrobblerGUI:
                             if submitted_lb or lastfm_enabled:
                                 record_scrobble_timestamp(track_key, now)
                 else:
+                    self.session.observe_miss()  # A miss breaks the "2 consecutive samples" chain.
                     if presence_active and (now - last_detected_ts) > INACTIVITY_TIMEOUT_SEC:
                         await rpc.clear()
                         presence_active = False
-                        last_track_key = ""
-                        last_artist_norm = ""
-                        pending_track_key = ""
+                        self.session.reset()
                         self.set_active_album_tracklist(None)
                         self.log("[Discord] Cleared presence due to inactivity.")
 
