@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en" data-skin="midnight-cobalt">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VinylSpin — UI Preview</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+
+    <!-- Toolbar: listening controls (the OS provides the real window chrome) -->
+    <header class="toolbar" aria-label="Listening controls">
+      <button type="button" class="btn btn-go" id="btnStart">&#9654; Start Listening</button>
+      <button type="button" class="btn btn-stop" id="btnStopListen" disabled>&#9632; Stop</button>
+      <button type="button" class="btn" id="btnSample">Sample Now</button>
+      <button type="button" class="btn" id="btnSync">Sync Discogs</button>
+      <button type="button" class="btn" id="missingBtn" aria-haspopup="dialog">
+        Missing Records <span class="count-badge" id="missingBadge">0</span>
+      </button>
+      <div class="toolbar-end">
+        <label class="skin-field" for="skinSelect">
+          Skin
+          <select id="skinSelect" class="select" aria-label="Skin (colors only)">
+            <option value="midnight-cobalt">Midnight Cobalt</option>
+            <option value="classic-slate">Classic Slate</option>
+            <option value="dark-olive">Dark Olive</option>
+          </select>
+        </label>
+        <button type="button" class="btn" id="btnSettings" aria-haspopup="dialog"><span aria-hidden="true">&#9881;</span> Settings</button>
+        <a class="btn btn-coffee" id="btnCoffee" href="https://buymeacoffee.com/CelestialGarlic" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">&#9749;</span> Buy Me a Coffee</a>
+        <span class="listen-pill is-idle" id="listenPill" role="status"><span class="dot"></span><span id="listenText">Idle</span></span>
+      </div>
+    </header>
+
+    <!-- Top row: audio input selector + live input waveform -->
+    <section class="top-row" aria-label="Audio input">
+      <div class="card audio-card">
+        <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
+        <div class="audio-row">
+          <select id="inputSelect" class="select">
+            <optgroup label="Line-In">
+              <option value="line-uca202" selected>[2] Line In (Behringer UCA202) (MME, 2ch)</option>
+              <option value="line-onboard">[4] Line In (Realtek Audio) (MME, 2ch)</option>
+            </optgroup>
+            <optgroup label="Microphone">
+              <option value="mic-array">[1] Microphone Array (Realtek Audio) (MME, 2ch)</option>
+              <option value="mic-usb">[3] Microphone (USB Audio Device) (MME, 1ch)</option>
+            </optgroup>
+          </select>
+          <button type="button" class="btn btn-sm" id="btnRefresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="card wave-card" aria-label="Live audio input">
+        <div class="wave-head">Signal: <span id="sigState" class="ok">Active</span> | Auto-Detect: <span id="autoState" class="ok">On</span> | <span id="dbReadout" class="tnum">-24 dB</span></div>
+        <canvas id="wave" class="wave-canvas" role="img" aria-label="Live audio input waveform, left and right channels"></canvas>
+      </div>
+    </section>
+
+    <!-- Main: art column + info column -->
+    <main class="main">
+      <aside class="card art-card" aria-label="Album art">
+        <canvas id="art" class="art-canvas" width="480" height="480" role="img" aria-label="Album art"></canvas>
+        <a class="discogs-link" id="discogsLink" href="#" target="_blank" rel="noopener noreferrer">
+          <span aria-hidden="true">&#8599;</span>
+          <span id="discogsText">View release on Discogs</span>
+        </a>
+        <ul class="meta-list">
+          <li><span aria-hidden="true">&#9673;</span> <span id="metaFormat">LP 33&#8531; RPM</span></li>
+          <li><span aria-hidden="true">&#8776;</span> <span id="metaMatch">Match confidence: 99%</span></li>
+        </ul>
+      </aside>
+
+      <div class="info-col">
+        <section class="card" aria-label="Now spinning">
+          <div class="card-head caps">
+            <span class="head-text" id="nowHead">Now Spinning</span>
+            <span class="side-badge" id="sideBadge" role="status" aria-live="polite" title="Side currently spinning (detected automatically)">Side A</span>
+          </div>
+          <div class="now-body">
+            <h1 class="now-title" id="nowTitle">Nothing detected yet</h1>
+            <div class="now-album" id="nowAlbum"></div>
+            <div class="now-sub tnum" id="nowSub"></div>
+            <div class="pills" aria-label="Service status">
+              <span class="pill" id="pillLastfm">Last.fm: Idle</span>
+              <span class="pill" id="pillLb">ListenBrainz: Idle</span>
+              <span class="pill" id="pillDiscord">Discord RPC: Idle</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card tracklist-card" aria-label="Record tracklist by side">
+          <div class="card-head caps">
+            <span class="head-text">Record Tracklist by Side</span>
+            <span class="side-follow">
+              <span class="side-chip" id="sideChip" aria-live="polite">Now on Side A &middot; auto-follow</span>
+              <button type="button" class="btn btn-sm btn-follow" id="btnFollow" hidden>Back to Side A</button>
+            </span>
+          </div>
+          <div class="tracklist-body">
+            <div class="tabs" role="tablist" aria-label="Record side (follows the spinning track automatically)">
+              <button type="button" class="tab" role="tab" id="tabA" data-side="A" aria-controls="trackPanel">Side A</button>
+              <button type="button" class="tab" role="tab" id="tabB" data-side="B" aria-controls="trackPanel">Side B</button>
+              <button type="button" class="tab" role="tab" id="tabC" data-side="C" aria-controls="trackPanel">Side C</button>
+              <button type="button" class="tab" role="tab" id="tabD" data-side="D" aria-controls="trackPanel">Side D</button>
+            </div>
+            <div class="track-well" id="trackPanel" role="tabpanel">
+              <div class="track-scroll">
+                <table class="tracks">
+                  <thead>
+                    <tr>
+                      <th class="col-num">#</th>
+                      <th>Title</th>
+                      <th class="col-dur">Duration</th>
+                      <th class="col-status">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tracks"></tbody>
+                </table>
+              </div>
+              <div class="side-preview" id="sidePreview" hidden></div>
+            </div>
+            <div class="link-row">
+              <button type="button" class="link-btn" id="lnkInfo">View Release Info</button>
+              <button type="button" class="link-btn" id="lnkMatch">Manual Match</button>
+              <button type="button" class="link-btn" id="lnkLastfm">Last.fm Profile</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Status log (collapsed by default) + status bar -->
+    <div class="logpanel" id="logPanel" role="log" aria-label="Status log" hidden></div>
+    <footer class="statusbar">
+      <span class="lead"><span class="glyph" aria-hidden="true">&#9888;</span>Status Log:</span>
+      <span class="status-msg tnum" id="statusMsg" aria-live="polite"></span>
+      <button type="button" class="link-btn" id="logToggle" aria-expanded="false" aria-controls="logPanel">Expand Log &#9660;</button>
+    </footer>
+  </div>
+
+  <!-- Missing Records modal -->
+  <dialog class="modal" id="missingDlg" aria-labelledby="missingTitle">
+    <div class="card-head caps">
+      <span id="missingTitle">Missing Records</span>
+      <button type="button" class="btn btn-sm" id="missingClose" aria-label="Close dialog">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-note">Scrobbled or detected records that are not in your Discogs collection. (Sample data)</p>
+      <div class="modal-list" id="missingList" role="listbox" aria-label="Missing records"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="missingSearch">Search Discogs</button>
+        <button type="button" class="btn" id="missingDismiss">Dismiss</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="missingDone">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings modal (preview only: nothing is stored or sent) -->
+  <dialog class="modal" id="settingsDlg" aria-labelledby="settingsTitle">
+    <div class="card-head caps">
+      <span id="settingsTitle">Settings</span>
+      <button type="button" class="btn btn-sm" id="settingsClose" aria-label="Close dialog">&times;</button>
+    </div>
+    <form class="modal-body" id="settingsForm" method="dialog" autocomplete="off">
+      <p class="modal-note">Service connections. (Preview only: nothing is saved or sent.)</p>
+      <fieldset class="field-group">
+        <legend>Last.fm</legend>
+        <label class="field" for="setLfmUser"><span>Username</span><input class="input" id="setLfmUser" type="text" spellcheck="false"></label>
+        <label class="field" for="setLfmKey"><span>API key</span><input class="input" id="setLfmKey" type="password"></label>
+        <label class="field" for="setLfmSecret"><span>API secret</span><input class="input" id="setLfmSecret" type="password"></label>
+        <label class="field" for="setLfmSession"><span>Session key</span><input class="input" id="setLfmSession" type="password"></label>
+        <div class="link-row">
+          <button type="button" class="btn" id="btnGetLfmSession">Get Last.FM Session Key</button>
+        </div>
+      </fieldset>
+      <fieldset class="field-group">
+        <legend>ListenBrainz</legend>
+        <label class="field" for="setLbToken"><span>User token</span><input class="input" id="setLbToken" type="password"></label>
+        <div class="link-row">
+          <a class="btn" id="btnGetLbToken" href="https://listenbrainz.org/settings/" target="_blank" rel="noopener noreferrer">Get ListenBrainz Token</a>
+        </div>
+      </fieldset>
+      <fieldset class="field-group">
+        <legend>Discogs</legend>
+        <label class="field" for="setDiscogsToken"><span>Personal token</span><input class="input" id="setDiscogsToken" type="password"></label>
+        <div class="link-row">
+          <a class="btn" id="btnGetDiscogsToken" href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener noreferrer">Get Discogs Token</a>
+        </div>
+      </fieldset>
+      <fieldset class="field-group">
+        <legend>Discord</legend>
+        <label class="check" for="setDiscord"><input id="setDiscord" type="checkbox" checked> Show what I'm spinning in Discord (Rich Presence)</label>
+      </fieldset>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="btnOpenDataFolder">Open Data Folder</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="settingsCancel">Cancel</button>
+        <button type="submit" class="btn btn-go" id="settingsSave">Save Settings</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
