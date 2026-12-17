@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -24,6 +25,16 @@ from scipy.io.wavfile import write as write_wav
 from shazamio import Shazam
 
 from vinyl_session import SessionState, observe_detection
+from vinyl_widgets import (
+    DEFAULT_SKIN,
+    SKINS,
+    GlowButton,
+    PillBadge,
+    Skin,
+    SpinningVinyl,
+    WaveformMeter,
+    load_art_photo,
+)
 
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
@@ -84,6 +95,22 @@ SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
 USER_AGENT = f"VinylSpin/1.0 +{DISCOGS_USERNAME or 'user'}"
 
 _FP_LOCK = threading.Lock()
+
+# Dark theme palette (Spotify / Discord inspired). UI colours only; no recognition logic reads these.
+DARK_BG = "#121212"
+DARK_CARD = "#181818"
+DARK_INPUT = "#242424"
+DARK_BTN = "#2a2a2a"
+DARK_BTN_HOVER = "#3a3a3a"
+DARK_BORDER = "#2a2a2a"
+DARK_TEXT = "#EDEDED"
+DARK_MUTED = "#A7A7A7"
+DARK_ACCENT = "#1DB954"
+DARK_ACCENT_HOVER = "#1ED760"
+DARK_DANGER = "#C62D3E"
+DARK_DANGER_HOVER = "#E22134"
+DARK_LOG_BG = "#0E0E0E"
+DARK_LOG_FG = "#B3B3B3"
 
 
 def reload_config() -> None:
@@ -974,6 +1001,86 @@ def log_missing_record(artist: str, album: str, track: str, log_fn=print) -> Non
     log_fn(f"[!] NOT IN DISCOGS: '{artist} - {album or track}' logged to Missing Records.")
 
 
+def load_missing_records() -> list[dict]:
+    """Read missing_from_discogs.json. A missing or corrupt file reads as an empty list."""
+    if not MISSING_FILE.exists():
+        return []
+    try:
+        with MISSING_FILE.open("r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except Exception:
+        return []
+    return [e for e in loaded if isinstance(e, dict)] if isinstance(loaded, list) else []
+
+
+def remove_missing_records(keys_to_remove: set[str]) -> int:
+    """Delete entries whose ``key`` is in ``keys_to_remove`` and rewrite the file atomically.
+
+    The file is re-read first, so entries logged by the listen loop while the window was open are kept.
+    Entries without a ``key`` cannot be targeted and are never removed. Returns the number removed.
+    """
+    if not keys_to_remove:
+        return 0
+    entries = load_missing_records()
+    kept = [e for e in entries if e.get("key") not in keys_to_remove]
+    removed = len(entries) - len(kept)
+    if removed == 0:
+        return 0
+    tmp_path = MISSING_FILE.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(kept, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, MISSING_FILE)
+    return removed
+
+
+DISCOGS_RELEASE_URL_TEMPLATE = "https://www.discogs.com/release/{release_id}"
+_RPC_UPDATE_PARAMS = frozenset(inspect.signature(AioPresence.update).parameters)
+
+
+def discogs_release_url(release_id) -> str | None:
+    """Discogs release page for a positive numeric release id, or None when the id is unusable."""
+    if release_id is None or isinstance(release_id, bool):
+        return None
+    try:
+        rid = int(str(release_id).strip())
+    except (TypeError, ValueError):
+        return None
+    if rid <= 0:
+        return None
+    return DISCOGS_RELEASE_URL_TEMPLATE.format(release_id=rid)
+
+
+def build_discord_activity(
+    server_line: str,
+    state_text: str,
+    album_display: str,
+    start_ts: int,
+    art_url: str = "",
+    release_url: str | None = None,
+) -> dict:
+    """Pure payload builder: keyword arguments for ``AioPresence.update()``.
+
+    ``buttons`` (View on Discogs) is added only when a Discogs release URL exists. ``details_url`` is added
+    only when the installed pypresence supports it, so older versions never receive an unknown keyword.
+    """
+    kwargs: dict = {
+        "activity_type": ActivityType.LISTENING,
+        "status_display_type": StatusDisplayType.DETAILS,
+        "details": server_line[:128],
+        "state": state_text[:128],
+        "large_text": album_display[:128],
+        "start": start_ts,
+    }
+    if art_url:
+        kwargs["large_image"] = art_url
+    if release_url:
+        if "buttons" in _RPC_UPDATE_PARAMS:
+            kwargs["buttons"] = [{"label": "View on Discogs", "url": release_url}]
+        if "details_url" in _RPC_UPDATE_PARAMS:
+            kwargs["details_url"] = release_url
+    return kwargs
+
+
 def submit_listenbrainz(artist: str, track: str, album: str, log_fn=print) -> bool:
     if not LISTENBRAINZ_TOKEN:
         return False
@@ -1102,8 +1209,8 @@ class VinylScrobblerGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("VinylSpin — Discogs, ListenBrainz, Last.fm & Discord RPC")
-        self.root.geometry("800x640")
-        self.root.minsize(720, 520)
+        self.root.geometry("1040x760")
+        self.root.minsize(960, 680)
 
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
@@ -1119,22 +1226,117 @@ class VinylScrobblerGUI:
         self.session = SessionState(2 * (LISTEN_INTERVAL_SEC + RECORD_SECONDS))
         self._rpc_queue: list[dict] = []
         self._rpc_queue_lock = threading.Lock()
+        self.skin: Skin = SKINS[DEFAULT_SKIN]
+        self.skin_var = tk.StringVar(value=DEFAULT_SKIN)
+        self._art_photo = None  # Keeps the Tk image alive (Tk drops images without a reference).
 
+        self._apply_dark_theme()
         self._build_ui()
         self._refresh_devices()
         self._check_scrobble_config()
         self._initial_sync()
 
+    def _apply_dark_theme(self) -> None:
+        """Skin-driven palette on the stdlib 'clam' ttk theme. Colours come from the active vinyl_widgets Skin."""
+        s = self.skin
+        DARK_BG, DARK_CARD, DARK_INPUT, DARK_BTN = s.bg, s.surface, s.surface, s.surface_hi
+        DARK_BTN_HOVER, DARK_BORDER, DARK_TEXT, DARK_MUTED = s.surface_hi, s.border, s.text, s.muted
+        DARK_ACCENT, DARK_ACCENT_HOVER = s.accent, s.accent_2
+        DARK_DANGER, DARK_DANGER_HOVER = s.danger, s.danger
+        self.root.configure(bg=DARK_BG)
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+
+        style.configure(".", background=DARK_BG, foreground=DARK_TEXT, font=("Segoe UI", 9))
+        style.configure("TFrame", background=DARK_BG)
+        style.configure("Bar.TFrame", background=DARK_BG)
+        style.configure("Card.TFrame", background=DARK_CARD)
+        style.configure("TLabel", background=DARK_BG, foreground=DARK_TEXT)
+        style.configure("Card.TLabel", background=DARK_CARD, foreground=DARK_TEXT)
+        style.configure("Muted.TLabel", background=DARK_CARD, foreground=DARK_MUTED, font=("Segoe UI", 8))
+        style.configure("Badge.TLabel", background=DARK_BG, foreground=DARK_ACCENT, font=("Segoe UI", 10, "bold"))
+        style.configure("Side.TLabel", background=DARK_CARD, foreground=DARK_ACCENT, font=("Segoe UI", 8, "bold"))
+        style.configure("Title.TLabel", background=DARK_CARD, foreground=DARK_TEXT, font=("Segoe UI", 12, "bold"))
+
+        style.configure("Card.TLabelframe", background=DARK_CARD, bordercolor=DARK_BORDER, relief="flat")
+        style.configure(
+            "Card.TLabelframe.Label", background=DARK_CARD, foreground=DARK_MUTED, font=("Segoe UI", 9, "bold")
+        )
+
+        style.configure(
+            "TButton", background=DARK_BTN, foreground=DARK_TEXT, borderwidth=0, focusthickness=0,
+            font=("Segoe UI", 9), padding=(12, 6),
+        )
+        style.map(
+            "TButton",
+            background=[("active", DARK_BTN_HOVER), ("disabled", DARK_INPUT)],
+            foreground=[("disabled", "#666666")],
+        )
+        style.configure(
+            "Accent.TButton", background=DARK_ACCENT, foreground="#000000", font=("Segoe UI", 9, "bold"),
+            padding=(12, 6),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", DARK_ACCENT_HOVER), ("disabled", DARK_INPUT)],
+            foreground=[("disabled", "#666666")],
+        )
+        style.configure("Danger.TButton", background=DARK_DANGER, foreground="#FFFFFF", padding=(12, 6))
+        style.map("Danger.TButton", background=[("active", DARK_DANGER_HOVER), ("disabled", DARK_INPUT)])
+        style.configure(
+            "Track.TButton", background=DARK_INPUT, foreground=DARK_TEXT, font=("Segoe UI", 8), padding=(8, 4)
+        )
+        style.map(
+            "Track.TButton",
+            background=[("active", DARK_ACCENT), ("disabled", DARK_INPUT)],
+            foreground=[("active", "#000000")],
+        )
+
+        style.configure(
+            "TEntry", fieldbackground=DARK_INPUT, foreground=DARK_TEXT, insertcolor=DARK_TEXT, bordercolor=DARK_BORDER
+        )
+        style.configure(
+            "TCombobox", fieldbackground=DARK_INPUT, foreground=DARK_TEXT, background=DARK_BTN,
+            arrowcolor=DARK_TEXT, bordercolor=DARK_BORDER,
+        )
+        style.map(
+            "TCombobox", fieldbackground=[("readonly", DARK_INPUT)], foreground=[("readonly", DARK_TEXT)]
+        )
+        self.root.option_add("*TCombobox*Listbox.background", DARK_INPUT)
+        self.root.option_add("*TCombobox*Listbox.foreground", DARK_TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", DARK_ACCENT)
+
+        style.configure("Horizontal.TProgressbar", background=DARK_ACCENT, troughcolor=DARK_INPUT, borderwidth=0)
+        style.configure(
+            "Vertical.TScrollbar", background=DARK_BTN, troughcolor=DARK_CARD, bordercolor=DARK_CARD,
+            arrowcolor=DARK_MUTED,
+        )
+        style.map("Vertical.TScrollbar", background=[("active", DARK_BTN_HOVER)])
+
+        style.configure(
+            "Treeview", background=DARK_INPUT, fieldbackground=DARK_INPUT, foreground=DARK_TEXT, rowheight=24,
+            bordercolor=DARK_BORDER,
+        )
+        style.configure(
+            "Treeview.Heading", background=DARK_BTN, foreground=DARK_TEXT, relief="flat", font=("Segoe UI", 9, "bold")
+        )
+        style.map("Treeview", background=[("selected", DARK_ACCENT)], foreground=[("selected", "#000000")])
+        style.map("Treeview.Heading", background=[("active", DARK_BTN_HOVER)])
+
     def _build_ui(self) -> None:
         pad = {"padx": 12, "pady": 6}
 
-        top_frame = ttk.Frame(self.root)
-        top_frame.pack(fill="x", **pad)
+        # ---- Top toolbar: transport + utilities, skin picker, and live status badge ----
+        top_frame = ttk.Frame(self.root, style="Bar.TFrame")
+        top_frame.pack(fill="x", padx=12, pady=(10, 4))
 
-        self.start_btn = ttk.Button(top_frame, text="Start Listening", command=self.start_listening)
+        self.start_btn = ttk.Button(
+            top_frame, text="▶ Start", style="Accent.TButton", command=self.start_listening
+        )
         self.start_btn.pack(side="left", padx=(0, 6))
 
-        self.stop_btn = ttk.Button(top_frame, text="Stop", command=self.stop_listening, state="disabled")
+        self.stop_btn = ttk.Button(top_frame, text="■ Stop", style="Danger.TButton", command=self.stop_listening,
+                                   state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 6))
 
         self.sample_now_btn = ttk.Button(
@@ -1158,11 +1360,15 @@ class VinylScrobblerGUI:
         )
         self.coffee_btn.pack(side="left")
 
-        self.status_badge = ttk.Label(top_frame, text="Idle", font=("Segoe UI", 10, "bold"))
-        self.status_badge.pack(side="right")
+        self.status_badge = PillBadge(top_frame, "IDLE", self.skin, tone="muted")
+        self.status_badge.pack(side="right", padx=(0, 12))
 
-        audio_frame = ttk.LabelFrame(self.root, text="Audio Input (Mic / Line-In)")
-        audio_frame.pack(fill="x", **pad)
+        # ---- Audio input card: device picker + live level meter ----
+        audio_row = ttk.Frame(self.root, style="Bar.TFrame")
+        audio_row.pack(fill="x", padx=12, pady=6)
+
+        audio_frame = ttk.LabelFrame(audio_row, text="Audio Input (Mic / Line-In)", style="Card.TLabelframe")
+        audio_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
 
         self.device_combo = ttk.Combobox(audio_frame, state="readonly")
         self.device_combo.pack(side="left", fill="x", expand=True, padx=(8, 6), pady=8)
@@ -1171,22 +1377,53 @@ class VinylScrobblerGUI:
         refresh_btn = ttk.Button(audio_frame, text="Refresh", command=self._refresh_devices)
         refresh_btn.pack(side="right", padx=(0, 8), pady=8)
 
-        now_frame = ttk.LabelFrame(self.root, text="Now Spinning")
-        now_frame.pack(fill="x", **pad)
+        meter_frame = ttk.LabelFrame(audio_row, text="Signal", style="Card.TLabelframe")
+        meter_frame.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        self.meter = WaveformMeter(meter_frame, self.skin, height=52)
+        self.meter.pack(fill="both", expand=True, padx=8, pady=6)
+
+        # ---- Hero card: art + record on the left, Now Spinning on the right ----
+        now_frame = ttk.Frame(self.root, style="Bar.TFrame")
+        now_frame.pack(fill="x", padx=12, pady=6)
+
+        art_card = ttk.Frame(now_frame, style="Card.TFrame", padding=12)
+        art_card.pack(side="left", padx=(0, 6))
+        self.art_label = tk.Label(art_card, bg=self.skin.surface, bd=0)
+        self.art_label.pack()
+        self.vinyl = SpinningVinyl(art_card, size=220, skin=self.skin)
+        self.vinyl.pack(pady=(6, 0))
+        self.discogs_link_var = tk.StringVar(value="")
+        self.discogs_link_label = tk.Label(
+            art_card, textvariable=self.discogs_link_var, bg=self.skin.surface, fg=self.skin.accent_2, bd=0,
+            cursor="hand2", font=("Segoe UI", 8, "underline"),
+        )
+        self.discogs_link_label.pack(pady=(4, 0))
+        self.discogs_link_label.bind("<Button-1>", lambda _e: self._open_discogs_link())
+        self._discogs_url: str | None = None
+
+        now_card = ttk.LabelFrame(now_frame, text="Now Spinning", style="Card.TLabelframe", padding=16)
+        now_card.pack(side="left", fill="both", expand=True, padx=(6, 0))
 
         self.track_var = tk.StringVar(value="Nothing detected yet")
         self.pressing_var = tk.StringVar(value="Waiting for audio input...")
         self.discogs_var = tk.StringVar(value=f"Collection: {DISCOGS_USERNAME or 'Not set'}")
 
-        ttk.Label(now_frame, textvariable=self.track_var, font=("Segoe UI", 11, "bold")).pack(
-            anchor="w", padx=10, pady=(6, 2)
-        )
-        ttk.Label(now_frame, textvariable=self.pressing_var).pack(anchor="w", padx=10, pady=1)
-        ttk.Label(now_frame, textvariable=self.discogs_var).pack(anchor="w", padx=10, pady=(1, 6))
+        ttk.Label(now_card, textvariable=self.track_var, style="Title.TLabel").pack(anchor="w", pady=(4, 2))
+        ttk.Label(now_card, textvariable=self.pressing_var, style="Card.TLabel").pack(anchor="w", pady=1)
+        ttk.Label(now_card, textvariable=self.discogs_var, style="Muted.TLabel").pack(anchor="w", pady=(1, 8))
 
-        self.tracklist_frame = ttk.Frame(now_frame)
+        pill_row = ttk.Frame(now_card, style="Card.TFrame")
+        pill_row.pack(anchor="w", pady=(4, 0))
+        self.pill_lastfm = PillBadge(pill_row, "Last.fm: Off", self.skin, tone="muted")
+        self.pill_lastfm.pack(side="left", padx=(0, 6))
+        self.pill_listenbrainz = PillBadge(pill_row, "ListenBrainz: Off", self.skin, tone="muted")
+        self.pill_listenbrainz.pack(side="left", padx=(0, 6))
+        self.pill_discord = PillBadge(pill_row, "Discord RPC: Off", self.skin, tone="muted")
+        self.pill_discord.pack(side="left")
 
-        tracklist_header = ttk.Frame(self.tracklist_frame)
+        self.tracklist_frame = ttk.Frame(now_frame, style="Card.TFrame")
+
+        tracklist_header = ttk.Frame(self.tracklist_frame, style="Card.TFrame")
         tracklist_header.pack(fill="x", pady=(2, 2))
 
         self.tracklist_toggle_btn = ttk.Button(
@@ -1199,26 +1436,136 @@ class VinylScrobblerGUI:
         ttk.Label(
             tracklist_header,
             text="Click any track to scrobble & update Discord",
-            font=("Segoe UI", 8),
+            style="Muted.TLabel",
         ).pack(side="left", padx=(8, 0))
 
-        self.tracklist_buttons_box = ttk.Frame(self.tracklist_frame)
+        self.tracklist_buttons_box = ttk.Frame(self.tracklist_frame, style="Card.TFrame")
 
-        self.sync_progress_frame = ttk.Frame(now_frame)
+        self.sync_progress_frame = ttk.Frame(now_frame, style="Card.TFrame")
         self.sync_progress_var = tk.StringVar(value="")
-        ttk.Label(self.sync_progress_frame, textvariable=self.sync_progress_var, font=("Segoe UI", 8)).pack(
+        ttk.Label(self.sync_progress_frame, textvariable=self.sync_progress_var, style="Muted.TLabel").pack(
             anchor="w", pady=(0, 2)
         )
         self.sync_progressbar = ttk.Progressbar(self.sync_progress_frame, mode="determinate")
         self.sync_progressbar.pack(fill="x")
 
-        log_frame = ttk.LabelFrame(self.root, text="Activity Log")
-        log_frame.pack(fill="both", expand=True, **pad)
+        # ---- Bottom status bar: one-line latest message; [Expand Log] reveals the full activity log ----
+        self.status_bar = tk.Frame(self.root, bg=self.skin.surface)
+        self.status_bar.pack(side="bottom", fill="x")
+        self.log_toggle_btn = ttk.Button(
+            self.status_bar, text="Expand Log ▲", command=self._toggle_log
+        )
+        self.log_toggle_btn.pack(side="right", padx=8, pady=4)
+        skin_box = tk.Frame(self.status_bar, bg=self.skin.surface)
+        skin_box.pack(side="right", padx=(0, 6), pady=4)
+        ttk.Label(skin_box, text="Skin", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self.skin_combo = ttk.Combobox(
+            skin_box, state="readonly", width=16, values=list(SKINS), textvariable=self.skin_var
+        )
+        self.skin_combo.pack(side="left")
+        self.skin_combo.bind("<<ComboboxSelected>>", self._on_skin_selected)
+        self.status_line_var = tk.StringVar(value="Ready.")
+        ttk.Label(self.status_bar, textvariable=self.status_line_var, style="Muted.TLabel").pack(
+            side="left", fill="x", expand=True, padx=12, pady=4
+        )
 
-        self.log_box = scrolledtext.ScrolledText(log_frame, height=11, state="disabled", font=("Consolas", 9))
-        self.log_box.pack(fill="both", expand=True, padx=8, pady=8)
+        self.log_frame = ttk.Frame(self.root, style="Card.TFrame")
+        self.log_expanded = False
+        self.log_box = scrolledtext.ScrolledText(
+            self.log_frame,
+            height=11,
+            state="disabled",
+            font=("Consolas", 9),
+            bg=self.skin.log_bg,
+            fg=self.skin.log_fg,
+            insertbackground=self.skin.log_fg,
+            selectbackground=self.skin.accent,
+            relief="flat",
+            borderwidth=0,
+            padx=8,
+            pady=6,
+        )
+        self.log_box.pack(fill="both", expand=True, padx=10, pady=8)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _toggle_log(self) -> None:
+        self.log_expanded = not self.log_expanded
+        if self.log_expanded:
+            self.log_frame.pack(side="bottom", fill="both", expand=True, before=self.status_bar, padx=12)
+            self.log_toggle_btn.configure(text="Collapse Log ▼")
+        else:
+            self.log_frame.pack_forget()
+            self.log_toggle_btn.configure(text="Expand Log ▲")
+
+    def _set_status(self, text: str, tone: str) -> None:
+        """Update the top-right status pill and the bottom one-line status bar (UI thread only)."""
+        self.status_badge.set_state(text, tone)
+
+    def _on_skin_selected(self, _event=None) -> None:
+        name = self.skin_var.get()
+        if name in SKINS:
+            self._apply_skin(SKINS[name])
+            self.log(f"[Skin] Switched to {name}.")
+
+    def _apply_skin(self, skin: Skin) -> None:
+        """Re-theme every widget that stores colours. Recognition state is untouched."""
+        self.skin = skin
+        self._apply_dark_theme()
+        self.root.configure(bg=skin.bg)
+        self.vinyl.set_skin(skin)
+        self.meter.set_skin(skin)
+        self.status_badge.set_skin(skin)
+        for pill in (self.pill_lastfm, self.pill_listenbrainz, self.pill_discord):
+            pill.set_skin(skin)
+        self.art_label.configure(bg=skin.surface)
+        self.discogs_link_label.configure(bg=skin.surface, fg=skin.accent_2)
+        self.log_box.configure(bg=skin.log_bg, fg=skin.log_fg, insertbackground=skin.log_fg)
+
+    def _set_pills(self, lastfm: tuple[str, str], listenbrainz: tuple[str, str], discord: tuple[str, str]) -> None:
+        """Each argument is (text, tone) for one service pill."""
+        self.pill_lastfm.set_state(*lastfm)
+        self.pill_listenbrainz.set_state(*listenbrainz)
+        self.pill_discord.set_state(*discord)
+
+    def _set_art(self, url: str) -> None:
+        """Show album art: fetch in a background thread, then render rounded on the UI thread (needs Pillow)."""
+        size = 150
+        if not url:
+            self.art_label.configure(image="")
+            self._art_photo = None
+            return
+
+        def _fetch_and_show() -> None:
+            data = None
+            try:
+                resp = requests.get(url, timeout=10)
+                if resp.status_code == 200:
+                    data = resp.content
+            except Exception:  # noqa: BLE001
+                data = None
+
+            def _apply() -> None:
+                photo = load_art_photo(data, size, self.skin.surface)
+                if photo is None:  # Pillow missing: keep the record placeholder, do not crash.
+                    self.art_label.configure(image="")
+                    self._art_photo = None
+                    return
+                self._art_photo = photo
+                self.art_label.configure(image=photo)
+
+            self.root.after(0, _apply)
+
+        threading.Thread(target=_fetch_and_show, daemon=True).start()
+
+    def _open_discogs_link(self) -> None:
+        if self._discogs_url:
+            webbrowser.open(self._discogs_url)
+
+    def _set_discogs_link(self, release_id) -> None:
+        """Show a clickable 'View release on Discogs' line for the active release (UI thread only)."""
+        self._discogs_url = discogs_release_url(release_id)
+        self.discogs_link_var.set(f"↗ View release on Discogs (#{release_id})" if self._discogs_url else "")
 
     def _queue_rpc_update(self, rpc_kwargs: dict) -> None:
         with self._rpc_queue_lock:
@@ -1276,7 +1623,7 @@ class VinylScrobblerGUI:
                 ttk.Label(
                     self.tracklist_buttons_box,
                     text=side_label,
-                    font=("Segoe UI", 8, "bold"),
+                    style="Side.TLabel",
                 ).grid(row=row_cursor, column=0, columnspan=max_cols, sticky="w", pady=(4, 1))
                 row_cursor += 1
 
@@ -1287,6 +1634,7 @@ class VinylScrobblerGUI:
                     btn = ttk.Button(
                         self.tracklist_buttons_box,
                         text=btn_text,
+                        style="Track.TButton",
                         command=lambda trk=title, m=match, sd_lbl=side_label: self.manual_scrobble_from_album(
                             m, trk, sd_lbl
                         ),
@@ -1328,20 +1676,18 @@ class VinylScrobblerGUI:
         self.discogs_var.set(f"{album_display} • In Discogs Collection (Manual Track)")
         self.log(f"[Manual LP] Selected '{server_line}' from '{album_display}'{side_tag}.")
 
-        rpc_kwargs = {
-            "activity_type": ActivityType.LISTENING,
-            "status_display_type": StatusDisplayType.DETAILS,
-            "details": server_line[:128],
-            "state": f"{pressing_info}{side_tag}"[:128],
-            "large_text": album_display[:128],
-            "start": ts_int,
-        }
-        if cover_url:
-            rpc_kwargs["large_image"] = cover_url
+        release_id = match.get("id")
+        rpc_kwargs = build_discord_activity(
+            server_line,
+            f"{pressing_info}{side_tag}",
+            album_display,
+            ts_int,
+            cover_url,
+            discogs_release_url(release_id),
+        )
         self._queue_rpc_update(rpc_kwargs)
 
         fp_copy = fresh_manual_fingerprint(self.latest_fingerprint, self.latest_fingerprint_ts, now)
-        release_id = match.get("id")
 
         def _send():
             if fp_copy:
@@ -1395,7 +1741,21 @@ class VinylScrobblerGUI:
 
         self.root.after(0, _apply)
 
+    def _refresh_service_pills(self, discord_state: tuple[str, str] | None = None) -> None:
+        """Pills reflect configuration; discord_state overrides the Discord pill once RPC connects or fails."""
+        lastfm_on = bool(LASTFM_API_KEY and LASTFM_API_SECRET and LASTFM_SESSION_KEY)
+        self.pill_lastfm.set_state(
+            "Last.fm: Scrobbling ✓" if lastfm_on else "Last.fm: Off", "success" if lastfm_on else "muted"
+        )
+        lb_on = bool(LISTENBRAINZ_TOKEN)
+        self.pill_listenbrainz.set_state(
+            "ListenBrainz: Scrobbling ✓" if lb_on else "ListenBrainz: Off", "success" if lb_on else "muted"
+        )
+        if discord_state is not None:
+            self.pill_discord.set_state(*discord_state)
+
     def _check_scrobble_config(self) -> None:
+        self._refresh_service_pills()
         if LISTENBRAINZ_TOKEN:
             self.log(f"[ListenBrainz] Scrobbling enabled (cooldown: {SCROBBLE_COOLDOWN_SEC}s).")
         else:
@@ -1475,6 +1835,7 @@ class VinylScrobblerGUI:
         win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
+        win.configure(bg=DARK_BG)
 
         frame = ttk.Frame(win, padding=14)
         frame.pack(fill="both", expand=True)
@@ -1557,7 +1918,7 @@ class VinylScrobblerGUI:
         btn_row = ttk.Frame(frame)
         btn_row.grid(row=len(fields) + 1, column=0, columnspan=2, sticky="e", pady=(14, 0))
         ttk.Button(btn_row, text="Cancel", command=win.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btn_row, text="Save Settings", command=_save).pack(side="right")
+        ttk.Button(btn_row, text="Save Settings", style="Accent.TButton", command=_save).pack(side="right")
 
     def log(self, message: str) -> None:
         def _append():
@@ -1566,6 +1927,7 @@ class VinylScrobblerGUI:
             self.log_box.insert("end", f"[{ts}] {message}\n")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
+            self.status_line_var.set(f"[{ts}] {message}"[:160])
 
         self.root.after(0, _append)
 
@@ -1656,16 +2018,104 @@ class VinylScrobblerGUI:
         threading.Thread(target=_run, daemon=True).start()
 
     def show_missing_records(self) -> None:
-        if not MISSING_FILE.exists():
-            messagebox.showinfo("Missing Records", "No uncataloged records logged yet.")
-            return
-        with MISSING_FILE.open("r", encoding="utf-8") as f:
-            data = json.load(f)
+        """Missing Records manager: multi-select, delete with confirmation, atomic save via remove_missing_records."""
+        data = load_missing_records()
         if not data:
             messagebox.showinfo("Missing Records", "No uncataloged records logged yet.")
             return
-        lines = [f"• {item.get('artist')} — {item.get('album')} (track: {item.get('detected_track')})" for item in data]
-        messagebox.showinfo("Not in Discogs Collection", "\n".join(lines))
+
+        win = tk.Toplevel(self.root)
+        win.title("Not in Discogs Collection")
+        win.geometry("760x420")
+        win.minsize(560, 300)
+        win.configure(bg=DARK_BG)
+        win.transient(self.root)
+
+        frame = ttk.Frame(win, style="Card.TFrame", padding=12)
+        frame.pack(fill="both", expand=True, padx=12, pady=12)
+
+        ttk.Label(
+            frame,
+            text="Select one or more entries (Ctrl/Shift-click), then remove them from Missing Records.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
+
+        table_box = ttk.Frame(frame, style="Card.TFrame")
+        table_box.pack(fill="both", expand=True)
+        columns = ("artist", "album", "track", "first_spun")
+        tree = ttk.Treeview(table_box, columns=columns, show="headings", selectmode="extended")
+        headings = {"artist": "Artist", "album": "Album", "track": "Detected Track", "first_spun": "First Spun"}
+        widths = {"artist": 170, "album": 220, "track": 200, "first_spun": 140}
+        for col in columns:
+            tree.heading(col, text=headings[col])
+            tree.column(col, width=widths[col], anchor="w", stretch=True)
+        scroll = ttk.Scrollbar(table_box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        state = {"entries": data}
+
+        def _populate(entries: list[dict]) -> None:
+            tree.delete(*tree.get_children())
+            for idx, item in enumerate(entries):
+                first = (item.get("first_spun") or "")[:19].replace("T", " ")
+                tree.insert(
+                    "",
+                    "end",
+                    iid=str(idx),
+                    values=(item.get("artist", ""), item.get("album", ""), item.get("detected_track", ""), first),
+                )
+            state["entries"] = entries
+            count_var.set(f"{len(entries)} entries")
+
+        def _remove_selected() -> None:
+            selection = tree.selection()
+            if not selection:
+                messagebox.showinfo("Missing Records", "Select at least one entry to remove.", parent=win)
+                return
+            entries = state["entries"]
+            chosen = [entries[int(iid)] for iid in selection if int(iid) < len(entries)]
+            keys = {item["key"] for item in chosen if item.get("key")}
+            if not keys:
+                messagebox.showwarning(
+                    "Missing Records", "The selected entries have no key and cannot be removed.", parent=win
+                )
+                return
+            preview = "\n".join(f"• {i.get('artist')} — {i.get('album')}" for i in chosen[:8])
+            if len(chosen) > 8:
+                preview += f"\n…and {len(chosen) - 8} more"
+            confirmed = messagebox.askyesno(
+                "Confirm Removal",
+                f"Remove {len(keys)} selected entr{'y' if len(keys) == 1 else 'ies'} from Missing Records?\n\n"
+                f"{preview}\n\nThis cannot be undone.",
+                parent=win,
+            )
+            if not confirmed:
+                return
+            removed = remove_missing_records(keys)
+            self.log(f"[Missing Records] Removed {removed} entr{'y' if removed == 1 else 'ies'}.")
+            remaining = load_missing_records()
+            _populate(remaining)
+            if not remaining:
+                messagebox.showinfo("Missing Records", "No uncataloged records logged yet.", parent=win)
+
+        def _select_all() -> None:
+            tree.selection_set(tree.get_children())
+
+        count_var = tk.StringVar(value="")
+        btn_row = ttk.Frame(frame, style="Card.TFrame")
+        btn_row.pack(fill="x", pady=(10, 0))
+        ttk.Label(btn_row, textvariable=count_var, style="Muted.TLabel").pack(side="left")
+        ttk.Button(btn_row, text="Close", command=win.destroy).pack(side="right")
+        ttk.Button(btn_row, text="Remove Selected", style="Danger.TButton", command=_remove_selected).pack(
+            side="right", padx=(0, 6)
+        )
+        ttk.Button(btn_row, text="Select All", command=_select_all).pack(
+            side="right", padx=(0, 6)
+        )
+
+        _populate(data)
 
     def start_listening(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
@@ -1675,7 +2125,9 @@ class VinylScrobblerGUI:
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.sample_now_btn.configure(state="normal")
-        self.status_badge.configure(text="Listening")
+        self._set_status("LISTENING", "success")
+        self.vinyl.set_spinning(True)
+        self.meter.set_active(True)
 
         choice = self.device_combo.get()
         dev_idx = self.device_map.get(choice)
@@ -1692,7 +2144,7 @@ class VinylScrobblerGUI:
         self.wake_event.set()
         self.stop_btn.configure(state="disabled")
         self.sample_now_btn.configure(state="disabled")
-        self.status_badge.configure(text="Stopping...")
+        self._set_status("STOPPING", "warning")
 
     def trigger_sample_now(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive() and not self.stop_event.is_set():
@@ -1719,6 +2171,7 @@ class VinylScrobblerGUI:
 
         try:
             rpc = await connect_discord_rpc(DISCORD_APP_ID, log_fn=self.log)
+            self.root.after(0, lambda: self._refresh_service_pills(("Discord RPC: Active", "accent")))
 
             while not self.stop_event.is_set():
                 if await self._flush_queued_rpc(rpc):
@@ -1726,9 +2179,10 @@ class VinylScrobblerGUI:
                     last_detected_ts = time.time()
 
                 self.log(f"[Audio] Sampling {RECORD_SECONDS}s snippet...")
-                wav_path, fingerprint, _, _ = await asyncio.to_thread(
+                wav_path, fingerprint, capture_rms_db, _ = await asyncio.to_thread(
                     record_audio_snippet, dev_idx, RECORD_SECONDS, 44100, self.log
                 )
+                self.root.after(0, functools.partial(self.meter.push_level_db, capture_rms_db))  # UI-only display.
                 if self.stop_event.is_set():
                     if wav_path and os.path.exists(wav_path):
                         os.remove(wav_path)
@@ -1771,14 +2225,16 @@ class VinylScrobblerGUI:
                             f"[Pending] '{detected['artist']} - {resolved_track}' is not in your Discogs "
                             "collection — not scrobbled or logged. Pick the track in the tracklist if it is yours."
                         )
-                        self.root.after(
-                            0,
-                            lambda t=f"{detected['artist']} - {resolved_track}": (
-                                self.track_var.set(t),
-                                self.pressing_var.set("Unmatched"),
-                                self.discogs_var.set("Not in Discogs collection (pending)"),
-                            ),
-                        )
+                        # While a Discogs release is locked, keep the confirmed record on screen.
+                        if self.session.lock_release_id is None:
+                            self.root.after(
+                                0,
+                                lambda t=f"{detected['artist']} - {resolved_track}": (
+                                    self.track_var.set(t),
+                                    self.pressing_var.set("Unmatched"),
+                                    self.discogs_var.set("Not in Discogs collection (pending)"),
+                                ),
+                            )
                     elif not decision.confirmed:
                         self.log(
                             f"[Recognize] Unconfirmed '{detected['artist']} - {resolved_track}' "
@@ -1822,23 +2278,25 @@ class VinylScrobblerGUI:
                             0,
                             lambda t=server_line,
                             p=pressing_info,
-                            d=f"{album_display} • {discogs_status}": (
+                            d=f"{album_display} • {discogs_status}",
+                            rid=match.get("id"),
+                            art=art_url: (
                                 self.track_var.set(t),
                                 self.pressing_var.set(p),
                                 self.discogs_var.set(d),
+                                self._set_discogs_link(rid),
+                                self._set_art(art),
                             ),
                         )
 
-                        rpc_kwargs = {
-                            "activity_type": ActivityType.LISTENING,
-                            "status_display_type": StatusDisplayType.DETAILS,
-                            "details": server_line[:128],
-                            "state": pressing_info[:128],
-                            "large_text": album_display[:128],
-                            "start": ts_int,
-                        }
-                        if art_url:
-                            rpc_kwargs["large_image"] = art_url
+                        rpc_kwargs = build_discord_activity(
+                            server_line,
+                            pressing_info,
+                            album_display,
+                            ts_int,
+                            art_url,
+                            discogs_release_url(match.get("id")),
+                        )
 
                         await rpc.update(**rpc_kwargs)
                         presence_active = True
@@ -1897,7 +2355,9 @@ class VinylScrobblerGUI:
                     self.start_btn.configure(state="normal"),
                     self.stop_btn.configure(state="disabled"),
                     self.sample_now_btn.configure(state="disabled"),
-                    self.status_badge.configure(text="Idle"),
+                    self._set_status("IDLE", "muted"),
+                    self.vinyl.set_spinning(False),
+                    self.meter.set_active(False),
                 ),
             )
 
