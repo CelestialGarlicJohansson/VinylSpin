@@ -1,5 +1,7 @@
 # VinylSpin
 
+![VinylSpin Screenshot](VinylSpinScreenshot.png)
+
 **Built so you never miss a scrobble when spinning records at home.**
 
 VinylSpin listens to your turntable in real time, cross-references your personal Discogs library, flags any record you play that is missing from your collection, updates your Discord Rich Presence (`Artist - Track - Vinyl`), and automatically scrobbles every track to Last.fm and ListenBrainz.
