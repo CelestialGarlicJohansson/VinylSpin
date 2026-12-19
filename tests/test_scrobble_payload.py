@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -150,6 +151,123 @@ class MusicBrainzLookupTests(unittest.TestCase):
     def test_invalid_release_id_skips_network(self):
         with mock.patch.object(vg.requests, "get") as get:
             self.assertIsNone(vg.lookup_musicbrainz_release_mbid(None, log_fn=lambda _m: None))
+        get.assert_not_called()
+
+
+_OVERRIDE_MBID = "11111111-2222-3333-4444-555555555555"
+_URL_MBID = "22222222-3333-4444-5555-666666666666"
+
+
+class _OverrideFileMixin:
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp(prefix="vinylspin_mb_test_"))
+        self.override_file = self._tmp / "mbid_overrides.json"
+        self._patches = [
+            mock.patch.object(vg, "MB_OVERRIDES_FILE", self.override_file),
+            mock.patch.object(vg, "_MB_RELEASE_CACHE", {}),
+            mock.patch.object(vg, "_MB_NOT_FOUND_UNTIL", {}),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+
+    def write_overrides(self, data):
+        self.override_file.write_text(json.dumps(data), encoding="utf-8")
+
+
+class ParseMusicBrainzMbidTests(unittest.TestCase):
+    def test_raw_uuid_is_accepted_and_lowercased(self):
+        self.assertEqual(vg.parse_musicbrainz_release_mbid(_OVERRIDE_MBID.upper()), _OVERRIDE_MBID)
+
+    def test_release_url_is_parsed_to_uuid(self):
+        url = f"https://musicbrainz.org/release/{_OVERRIDE_MBID}/"
+        self.assertEqual(vg.parse_musicbrainz_release_mbid(url), _OVERRIDE_MBID)
+
+    def test_invalid_values_return_none(self):
+        for bad in ["", "not-a-uuid", "https://musicbrainz.org/artist/" + _OVERRIDE_MBID, None, 12345]:
+            with self.subTest(value=bad):
+                self.assertIsNone(vg.parse_musicbrainz_release_mbid(bad))
+
+
+class MusicBrainzOverrideTests(_OverrideFileMixin, unittest.TestCase):
+    def test_override_wins_over_url_lookup(self):
+        self.write_overrides({"12345": f"https://musicbrainz.org/release/{_OVERRIDE_MBID}"})
+        with mock.patch.object(vg.requests, "get") as get:
+            result = vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+        self.assertEqual(result, _OVERRIDE_MBID)
+        get.assert_not_called()
+
+    def test_invalid_override_is_ignored_and_url_lookup_runs(self):
+        self.write_overrides({"12345": "garbage"})
+        logs = []
+        body = {"relations": [{"target-type": "release", "release": {"id": _URL_MBID}}]}
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(200, body)) as get:
+            result = vg.lookup_musicbrainz_release_mbid(12345, log_fn=logs.append)
+        self.assertEqual(result, _URL_MBID)
+        get.assert_called_once()
+        self.assertTrue(any("Ignoring invalid override" in m for m in logs))
+
+    def test_override_for_other_release_does_not_apply(self):
+        self.write_overrides({"99999": _OVERRIDE_MBID})
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(200, {"relations": []})) as get:
+            self.assertIsNone(vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None))
+        get.assert_called_once()
+
+    def test_corrupt_override_file_is_ignored(self):
+        self.override_file.write_text("{not json", encoding="utf-8")
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(200, {"relations": []})):
+            self.assertIsNone(vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None))
+
+    def test_user_agent_contains_contact_url(self):
+        self.assertIn("https://github.com/CelestialGarlicJohansson/VinylSpin", vg.USER_AGENT)
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(200, {"relations": []})) as get:
+            vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+        self.assertEqual(get.call_args.kwargs["headers"]["User-Agent"], vg.USER_AGENT)
+
+
+class MusicBrainz404TtlTests(_OverrideFileMixin, unittest.TestCase):
+    def test_404_is_cached_and_not_requeried_within_ttl(self):
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(404, {})) as get:
+            first = vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+            second = vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+        self.assertIsNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(get.call_count, 1)
+
+    def test_404_is_requeried_after_ttl_expires(self):
+        with mock.patch.object(vg, "MB_NOT_FOUND_TTL_SEC", 0), mock.patch.object(
+            vg.requests, "get", return_value=_JsonResp(404, {})
+        ) as get:
+            vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+            vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+        self.assertEqual(get.call_count, 2)
+
+    def test_404_does_not_block_a_later_override(self):
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(404, {})):
+            vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+        self.write_overrides({"12345": _OVERRIDE_MBID})
+        self.assertEqual(vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None), _OVERRIDE_MBID)
+
+    def test_server_error_is_not_cached_as_404(self):
+        with mock.patch.object(vg.requests, "get", return_value=_JsonResp(503, {})) as get:
+            vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+            vg.lookup_musicbrainz_release_mbid(12345, log_fn=lambda _m: None)
+        self.assertEqual(get.call_count, 2)
+
+
+class ListenBrainzOverridePayloadTests(_OverrideFileMixin, unittest.TestCase):
+    def test_override_release_mbid_lands_in_listenbrainz_payload(self):
+        self.write_overrides({"12345": f"https://musicbrainz.org/release/{_OVERRIDE_MBID}"})
+        with mock.patch.object(vg, "LISTENBRAINZ_TOKEN", "tok"), mock.patch.object(
+            vg.requests, "post", return_value=_Resp(200)
+        ) as post, mock.patch.object(vg.requests, "get") as get:
+            vg.submit_listenbrainz("Tool", "Schism Intro", "Undertow", album_artist="Tool", release_id=12345)
+        meta = post.call_args.kwargs["json"]["payload"][0]["track_metadata"]
+        self.assertEqual(meta["additional_info"]["release_mbid"], _OVERRIDE_MBID)
+        self.assertEqual(meta["additional_info"]["discogs_release_id"], "12345")
         get.assert_not_called()
 
 

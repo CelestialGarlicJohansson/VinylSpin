@@ -65,6 +65,7 @@ CACHE_FILE = APP_DATA_DIR / "collection_cache.json"
 MISSING_FILE = APP_DATA_DIR / "missing_from_discogs.json"
 RECENT_SCROBBLES_FILE = APP_DATA_DIR / "recent_scrobbles.json"
 LOCAL_FINGERPRINTS_FILE = APP_DATA_DIR / "local_fingerprints.json"
+MB_OVERRIDES_FILE = APP_DATA_DIR / "mbid_overrides.json"  # {"<discogs_release_id>": "<mbid or musicbrainz.org/release URL>"}; separate from the Discogs cache so re-syncs never wipe it
 
 DISCOGS_USERNAME = os.getenv("DISCOGS_USERNAME", "").strip()
 DISCOGS_TOKEN = os.getenv("DISCOGS_TOKEN", "").strip()
@@ -83,7 +84,7 @@ LISTENBRAINZ_TIMEOUT_SEC = 20  # Submits timed out at 10 s during live spins.
 LISTENBRAINZ_MAX_ATTEMPTS = 2  # One retry for timeouts, connection errors, and 5xx only.
 LISTENBRAINZ_RETRY_BACKOFF_SEC = 2
 
-USER_AGENT = f"VinylSpin/1.0 +{DISCOGS_USERNAME or 'user'}"
+USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"  # MusicBrainz asks for a contact URL.
 
 _FP_LOCK = threading.Lock()
 
@@ -106,7 +107,7 @@ def reload_config() -> None:
     RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
     INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
     SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
-    USER_AGENT = f"VinylSpin/1.0 +{DISCOGS_USERNAME or 'user'}"
+    USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"
 
 
 def normalize(text: str) -> str:
@@ -1061,21 +1062,65 @@ def build_discord_activity(
 
 
 MUSICBRAINZ_URL_LOOKUP = "https://musicbrainz.org/ws/2/url"
+MB_NOT_FOUND_TTL_SEC = 3600  # Unlinked bootlegs stay unlinked; re-check hourly instead of on every track.
 _MB_RELEASE_CACHE: dict[str, str | None] = {}
+_MB_NOT_FOUND_UNTIL: dict[str, float] = {}  # Discogs URL -> time.monotonic() deadline for a cached 404.
 _MB_CACHE_LOCK = threading.Lock()
+_MB_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+_MB_RELEASE_URL_RE = re.compile(r"musicbrainz\.org/release/([0-9a-f-]{36})(?:[/?#]|$)", re.IGNORECASE)
+
+
+def parse_musicbrainz_release_mbid(value) -> str | None:
+    """Lowercase release MBID from a raw UUID or a musicbrainz.org/release/<uuid> URL, or None when invalid."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    url_match = _MB_RELEASE_URL_RE.search(text)
+    candidate = url_match.group(1) if url_match else text
+    if _MB_UUID_RE.fullmatch(candidate):
+        return candidate.lower()
+    return None
+
+
+def _local_override_mbid(release_id, log_fn=print) -> str | None:
+    """MBID pinned for this Discogs release in mbid_overrides.json, or None.
+
+    The file is read on each call, so edits apply without restarting the app.
+    """
+    key = str(release_id)
+    try:
+        overrides = json.loads(MB_OVERRIDES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log_fn(f"[MusicBrainz] Could not read {MB_OVERRIDES_FILE.name}: {e}")
+        return None
+    if not isinstance(overrides, dict) or key not in overrides:
+        return None
+    mbid = parse_musicbrainz_release_mbid(overrides[key])
+    if mbid is None:
+        log_fn(f"[MusicBrainz] Ignoring invalid override for Discogs {key}: {overrides[key]!r}")
+    return mbid
 
 
 def lookup_musicbrainz_release_mbid(release_id, log_fn=print) -> str | None:
-    """MusicBrainz release MBID linked to a Discogs release id, or None when none is linked or the lookup fails.
+    """MusicBrainz release MBID for a Discogs release id, or None when none is linked or the lookup fails.
 
-    Results are cached per process. Network or HTTP failures are not cached, so a later spin retries.
+    Order: local override file, then the in-process cache, then the MusicBrainz URL lookup.
+    Successful lookups are cached per process. A 404 is cached for MB_NOT_FOUND_TTL_SEC.
+    Other network or HTTP failures are not cached, so a later spin retries.
     """
     url = discogs_release_url(release_id)
     if not url:
         return None
+    override = _local_override_mbid(release_id, log_fn=log_fn)
+    if override:
+        return override
     with _MB_CACHE_LOCK:
         if url in _MB_RELEASE_CACHE:
             return _MB_RELEASE_CACHE[url]
+        if _MB_NOT_FOUND_UNTIL.get(url, 0.0) > time.monotonic():
+            return None
     try:
         resp = requests.get(
             MUSICBRAINZ_URL_LOOKUP,
@@ -1083,6 +1128,11 @@ def lookup_musicbrainz_release_mbid(release_id, log_fn=print) -> str | None:
             headers={"User-Agent": USER_AGENT},
             timeout=10,
         )
+        if resp.status_code == 404:
+            with _MB_CACHE_LOCK:
+                _MB_NOT_FOUND_UNTIL[url] = time.monotonic() + MB_NOT_FOUND_TTL_SEC
+            log_fn(f"[MusicBrainz] No release linked to {url}; not re-checking for {MB_NOT_FOUND_TTL_SEC // 60} min")
+            return None
         if resp.status_code != 200:
             log_fn(f"[MusicBrainz] HTTP {resp.status_code} looking up {url}")
             return None
