@@ -14,4 +14,4 @@
    - Update `01_Current_State.md` with what now works, any remaining issues, and the next task.
    - Check off completed items (`- [x]`) in `03_Plan_and_Tasks.md`.
    - Append a 1–2 line entry to `02_Prompt_Log.md` formatted as: `N. **[YYYY-MM-DD | Model Name]** — Short summary of prompt and changes made.`
-4. **Never run recursive searches inside .venv or .venv-1
+4. **Never run recursive searches inside .venv or .venv-3
