@@ -17,8 +17,25 @@ from datetime import datetime
 from dotenv import set_key
 from shazamio import Shazam
 
+import session_log
 import vinyl_gui as vg
-from engine_helpers import build_tracklist, choose_input, classify_log, find_track_index, group_inputs
+from engine_helpers import (
+    build_tracklist,
+    choose_input,
+    classify_log,
+    find_locked_track,
+    find_track_index,
+    group_inputs,
+    pending_message,
+    recognized_by_text,
+    search_collection,
+    LEARN_SAMPLES_PER_TRACK,
+    gate_message,
+    learn_progress_message,
+    should_idle,
+    should_learn,
+    should_recognize,
+)
 from vinyl_session import SessionState, observe_detection
 
 LEVEL_STALE_SEC = 0.4  # A level older than this means no capture is running: the meter reads flat.
@@ -44,6 +61,9 @@ class VinylEngine:
         self._rpc_queue_lock = threading.Lock()
         self._level_db = FLAT_DB
         self._level_ts = 0.0
+        # Picker-lock learning: the confirmed track the next snippets are saved under (None when not learning).
+        self._learn: dict | None = None
+        self._sample_forced = False  # Sample Now forces one recognition cycle even while a locked track is known.
 
     # ---- plumbing -------------------------------------------------------------------------------
     def emit(self, event: str, data: dict | None = None) -> None:
@@ -53,10 +73,9 @@ class VinylEngine:
             pass
 
     def log(self, message: str) -> None:
-        self.emit(
-            "log",
-            {"time": datetime.now().strftime("%H:%M:%S"), "message": message, "level": classify_log(message)},
-        )
+        stamp = datetime.now().strftime("%H:%M:%S")
+        session_log.write(stamp, message)  # Also kept on disk so the run can be read without copying.
+        self.emit("log", {"time": stamp, "message": message, "level": classify_log(message)})
 
     def _set_status(self, status: str) -> None:
         self.status = status
@@ -179,7 +198,11 @@ class VinylEngine:
 
     def _now_payload(self, match: dict, artist: str, track: str, pressing: str, art_url: str, source: str) -> dict:
         tracks = self.tracklist["tracks"] if self.tracklist else []
-        idx = find_track_index(tracks, track)
+        # Under a picker lock the title must match a track exactly ("Schism" is not "Schism Intro").
+        if self.session.hard_lock:
+            idx = find_locked_track(tracks, track)
+        else:
+            idx = find_track_index(tracks, track)
         rid = match.get("id")
         return {
             "artist": artist,
@@ -232,6 +255,8 @@ class VinylEngine:
         ts_int = int(now)
         track_key = vg.make_track_key(artist, track_title)
         self.session.confirm_manual(track_key, artist, match.get("id"))  # A click confirms and sets the lock.
+        self.wake_event.set()  # Wakes the loop if it is idle after learning a previous track.
+        self._set_learn_target(match, entry, artist, track_title, album_display, cover_url, track_key)
         server_line = f"{artist} - {track_title} - Vinyl"
         side_tag = f" • {entry['side']}"
         self.log(f"[Manual LP] Selected '{server_line}' from '{album_display}'{side_tag}.")
@@ -250,13 +275,144 @@ class VinylEngine:
         fp_copy = vg.fresh_manual_fingerprint(self.latest_fingerprint, self.latest_fingerprint_ts, now)
         threading.Thread(
             target=self._manual_side_effects,
-            args=(fp_copy, artist, track_title, album_display, cover_url, release_id, track_key, now, entry["i"]),
+            args=(
+                fp_copy,
+                artist,
+                track_title,
+                album_display,
+                cover_url,
+                release_id,
+                track_key,
+                now,
+                entry["i"],
+                match.get("artist", ""),
+            ),
             daemon=True,
         ).start()
         return {"ok": True}
 
+    # ---- picker-lock learning (Phase 1b) --------------------------------------------------------
+    def _set_learn_target(self, match, entry, artist, track_title, album_display, cover_url, track_key) -> None:
+        """Start learning the confirmed track. Only meaningful while a picker lock is on."""
+        if not self.session.hard_lock:
+            self._learn = None
+            return
+        self._learn = {
+            "release_id": match.get("id"),
+            "track_key": track_key,
+            "artist": artist,
+            "track": track_title,
+            "album": album_display,
+            "cover": cover_url,
+            "index": entry["i"],
+            "learned": 0,
+        }
+
+    def _maybe_learn(self, fingerprint) -> None:
+        """Save this snippet as a learned sample of the locked track (capped per track). Runs only under a lock."""
+        target = self._learn
+        if not should_learn(self.session.hard_lock, target is not None, target["learned"] if target else 0, fingerprint):
+            return
+        saved = vg.save_local_fingerprint(
+            fingerprint,
+            artist=target["artist"],
+            track=target["track"],
+            album=target["album"],
+            cover=target["cover"],
+            log_fn=self.log,
+            source="manual",
+            release_id=target["release_id"],
+            confirmed=True,
+        )
+        if saved:
+            target["learned"] += 1
+
+    # ---- picker lock (Phase 1) ------------------------------------------------------------------
+    def search_collection(self, query: str) -> list[dict]:
+        return search_collection(self.collection, query)
+
+    def preview_release(self, release_id) -> dict | None:
+        """Read-only: the grouped tracklist of a collection release. Changes no lock or state."""
+        match = next((r for r in self.collection if str(r.get("id")) == str(release_id)), None)
+        return build_tracklist(match)
+
+    def lock_release(self, release_id, track_index: int | None = None) -> dict:
+        """Pick a release from the collection and lock to it. Works idle or listening.
+
+        Sets the tracklist, a hard lock (other releases are refused), and, when a track is given, confirms
+        it and sends the Discord update. Nothing is sent while idle: RPC only exists inside the listen loop.
+        """
+        match = next((r for r in self.collection if str(r.get("id")) == str(release_id)), None)
+        if match is None:
+            return {"ok": False, "error": "That release is not in your collection cache."}
+        tl = build_tracklist(match)
+        if not tl:
+            return {"ok": False, "error": "That release has no tracklist to lock to."}
+        self._set_tracklist(match)
+        self.session.set_hard_lock(match.get("id"))
+        label = f"{match.get('artist', '')} - {match.get('title', '')}"
+        self.log(f"[Lock] Locked to '{label}'. Other releases are ignored.")
+        if track_index is not None:
+            res = self.manual_match(track_index)
+            self._emit_locked(match, waiting=False)
+            return res
+        self._emit_locked(match, waiting=True)
+        self._queue_waiting_presence(match)
+        return {"ok": True}
+
+    def _emit_locked(self, match: dict, waiting: bool) -> None:
+        self.emit(
+            "locked",
+            {
+                "release_id": match.get("id"),
+                "title": match.get("title", ""),
+                "artist": match.get("artist", ""),
+                "waiting": waiting,
+            },
+        )
+
+    def _queue_waiting_presence(self, match: dict) -> None:
+        """Discord shows the locked release with no track claimed yet. Sent on the next listen-loop tick."""
+        album = match.get("title", "")
+        artist = match.get("artist", "")
+        pressing = match.get("clean_format_str") or vg.format_pressing_display(match.get("format_str", "Vinyl"))
+        self._queue_rpc_update(
+            vg.build_discord_activity(
+                f"{artist} - {album} - Vinyl",
+                f"{pressing} \u00b7 waiting for a track",
+                album,
+                int(time.time()),
+                match.get("cover_image", ""),
+                vg.discogs_release_url(match.get("id")),
+            )
+        )
+
+    def locked_release(self) -> dict | None:
+        """The active picker lock as {release_id, artist, title, waiting}, or None when auto-detecting."""
+        if not self.session.hard_lock:
+            return None
+        match = next((r for r in self.collection if str(r.get("id")) == str(self.session.lock_release_id)), None)
+        if match is None:
+            return None
+        return {
+            "release_id": match.get("id"),
+            "artist": match.get("artist", ""),
+            "title": match.get("title", ""),
+            "waiting": self.session.last_track_key == "",
+        }
+
+    def unlock(self) -> dict:
+        if not self.session.hard_lock:
+            return {"ok": False, "error": "Not locked to a release."}
+        self.session.release_hard_lock()
+        self._learn = None  # Unlocked: nothing is learned any more.
+        self.wake_event.set()  # Wakes an idle loop so it resumes automatic detection right away.
+        self.emit("unlocked", {})
+        self.log("[Lock] Unlocked. Back to automatic detection.")
+        return {"ok": True}
+
     def _manual_side_effects(
-        self, fp_copy, artist, track_title, album_display, cover_url, release_id, track_key, now, index
+        self, fp_copy, artist, track_title, album_display, cover_url, release_id, track_key, now, index, album_artist=""
     ) -> None:
         ts_int = int(now)
         if fp_copy:
@@ -277,8 +433,17 @@ class VinylEngine:
             return
         lastfm_enabled = bool(vg.LASTFM_API_KEY and vg.LASTFM_API_SECRET and vg.LASTFM_SESSION_KEY)
         if lastfm_enabled:
-            vg.scrobble_lastfm(artist, track_title, album_display, ts_int, log_fn=self.log)
-        submitted_lb = vg.submit_listenbrainz(artist, track_title, album_display, log_fn=self.log)
+            vg.scrobble_lastfm(
+                artist, track_title, album_display, ts_int, log_fn=self.log, album_artist=album_artist
+            )
+        submitted_lb = vg.submit_listenbrainz(
+            artist,
+            track_title,
+            album_display,
+            log_fn=self.log,
+            album_artist=album_artist,
+            release_id=release_id,
+        )
         if submitted_lb or lastfm_enabled:
             vg.record_scrobble_timestamp(track_key, now)
             self.emit("scrobbled", {"release_id": release_id, "track_index": index})
@@ -308,6 +473,7 @@ class VinylEngine:
         if not self.is_listening():
             return {"ok": False, "error": "Start listening first."}
         self.log("[Audio] Manual sample requested...")
+        self._sample_forced = True  # One recognition cycle even while a locked track is known.
         self.wake_event.set()
         return {"ok": True}
 
@@ -325,6 +491,7 @@ class VinylEngine:
         last_detected_ts = 0.0
         presence_active = False
         self.session.reset()  # Every Start begins a fresh session.
+        self._sample_forced = False
 
         try:
             try:
@@ -339,7 +506,35 @@ class VinylEngine:
                     presence_active = True
                     last_detected_ts = time.time()
 
-                self.log(f"[Audio] Sampling {vg.RECORD_SECONDS}s snippet...")
+                # Learning is finished for the locked track: stop recording and wait for a wake-up
+                # (double-click, Sample Now, Unlock, or Stop). Discord and scrobbling are not affected.
+                learned_now = self._learn["learned"] if self._learn else 0
+                track_known = self.session.last_track_key != ""
+                if should_idle(
+                    self.session.hard_lock, track_known, learned_now, LEARN_SAMPLES_PER_TRACK, self._sample_forced
+                ):
+                    self.log(
+                        f"[Audio] Locked track learned ({learned_now}/{LEARN_SAMPLES_PER_TRACK}). Idle: no capture until "
+                        "you double-click a track, press Sample Now, or Unlock."
+                    )
+                    self.wake_event.clear()
+                    while not self.stop_event.is_set() and not self.wake_event.is_set():
+                        if await self._flush_queued_rpc(rpc):
+                            presence_active = True
+                            last_detected_ts = time.time()
+                        await asyncio.sleep(1)
+                    continue
+
+                forced = self._sample_forced
+                self._sample_forced = False
+                track_confirmed = self.session.last_track_key != ""
+                recognize = should_recognize(self.session.hard_lock, track_confirmed, forced)
+                self.log(gate_message(self.session.hard_lock, track_confirmed, recognize, forced))
+                if not recognize:
+                    learned = self._learn["learned"] if self._learn else 0
+                    self.log(learn_progress_message(learned))
+                else:
+                    self.log(f"[Audio] Sampling {vg.RECORD_SECONDS}s snippet...")
                 wav_path, fingerprint, _capture_db, _ = await asyncio.to_thread(
                     vg.record_audio_snippet,
                     dev_idx,
@@ -358,19 +553,30 @@ class VinylEngine:
                     self.latest_fingerprint = fingerprint
                     self.latest_fingerprint_ts = time.time()
 
-                detected = await vg.identify_track(shazam, wav_path, self.log) if wav_path else None
-                if not detected and fingerprint:
-                    detected = await asyncio.to_thread(
-                        vg.match_local_fingerprint,
-                        fingerprint,
-                        vg.LOCAL_FP_SIMILARITY_THRESHOLD,
-                        self.log,
-                    )
+                if not recognize:
+                    # Locked track is known: no Shazam, no LocalFP. Learn the snippet and move on.
+                    if wav_path and os.path.exists(wav_path):
+                        os.remove(wav_path)
+                    self._maybe_learn(fingerprint)
+                    detected = None
+                    recognized_now = False
+                else:
+                    recognized_now = True
+                    detected = await vg.identify_track(shazam, wav_path, self.log) if wav_path else None
+                    if not detected and fingerprint:
+                        detected = await asyncio.to_thread(
+                            vg.match_local_fingerprint,
+                            fingerprint,
+                            vg.LOCAL_FP_SIMILARITY_THRESHOLD,
+                            self.log,
+                        )
 
                 now = time.time()
                 ts_int = int(now)
 
-                if detected and detected["title"]:
+                if not recognized_now:
+                    pass  # Nothing to decide this cycle; the miss handling below must not run either.
+                elif detected and detected["title"]:
                     last_detected_ts = now
                     match = vg.match_collection(
                         detected["artist"],
@@ -385,11 +591,22 @@ class VinylEngine:
                     decision = observe_detection(
                         self.session, track_key, detected["artist"], match, detected.get("source"), now
                     )
-                    if decision.reason == "not_in_discogs":
+                    if decision.reason == "locked_out":
+                        # Picker lock: another release is refused. No scrobble, Discord, lock change, or LocalFP.
+                        self.log(
+                            f"[Locked] Heard '{detected['artist']} - {resolved_track}' from another release; "
+                            "ignored while locked to your pick."
+                        )
+                    elif decision.reason == "not_in_discogs":
                         # Pending/unmatched: no scrobble, Discord update, Missing Records entry, or LocalFP save.
                         self.log(
-                            f"[Pending] '{detected['artist']} - {resolved_track}' is not in your Discogs "
-                            "collection — not scrobbled or logged. Pick the track in the tracklist if it is yours."
+                            pending_message(
+                                detected["artist"],
+                                resolved_track,
+                                match,
+                                self.session.lock_release_id,
+                                detected.get("source"),
+                            )
                         )
                         # While a Discogs release is locked, keep the confirmed record on screen.
                         if self.session.lock_release_id is None:
@@ -415,6 +632,18 @@ class VinylEngine:
                         discogs_status = "In Discogs Collection"
 
                         self._set_tracklist(match)
+                        if self.session.hard_lock and resolved_track:
+                            entry_idx = find_locked_track(self.tracklist["tracks"], resolved_track)
+                            if entry_idx >= 0:
+                                self._set_learn_target(
+                                    match,
+                                    self.tracklist["tracks"][entry_idx],
+                                    detected["artist"],
+                                    resolved_track,
+                                    album_display,
+                                    art_url,
+                                    track_key,
+                                )
 
                         # decision.is_new is the CONFIRMING sample: the only one LocalFP may learn from.
                         if fingerprint and detected.get("source") != "local_fp":
@@ -434,7 +663,7 @@ class VinylEngine:
                             )
 
                         server_line = f"{detected['artist']} - {resolved_track} - Vinyl"
-                        self.log(f"{server_line} | {pressing_info} | {discogs_status}")
+                        self.log(f"{server_line} | {pressing_info} | {discogs_status} | {recognized_by_text(detected.get('source'))}")
                         self.emit(
                             "now",
                             self._now_payload(
@@ -470,15 +699,26 @@ class VinylEngine:
                             )
                             if lastfm_enabled:
                                 await asyncio.to_thread(
-                                    vg.scrobble_lastfm,
+                                    functools.partial(
+                                        vg.scrobble_lastfm,
+                                        detected["artist"],
+                                        resolved_track,
+                                        album_display,
+                                        ts_int,
+                                        self.log,
+                                        album_artist=match.get("artist", ""),
+                                    )
+                                )
+                            submitted_lb = await asyncio.to_thread(
+                                functools.partial(
+                                    vg.submit_listenbrainz,
                                     detected["artist"],
                                     resolved_track,
                                     album_display,
-                                    ts_int,
                                     self.log,
+                                    album_artist=match.get("artist", ""),
+                                    release_id=match.get("id"),
                                 )
-                            submitted_lb = await asyncio.to_thread(
-                                vg.submit_listenbrainz, detected["artist"], resolved_track, album_display, self.log
                             )
                             if submitted_lb or lastfm_enabled:
                                 vg.record_scrobble_timestamp(track_key, now)
@@ -490,9 +730,10 @@ class VinylEngine:
                                         "track_index": find_track_index(tl, resolved_track),
                                     },
                                 )
-                else:
+                elif recognized_now:
                     self.session.observe_miss()  # A miss breaks the "2 consecutive samples" chain.
-                    if presence_active and (now - last_detected_ts) > vg.INACTIVITY_TIMEOUT_SEC:
+                    # A picker lock keeps Discord up: Shazam often misses bootlegs, so silence is not evidence.
+                    if presence_active and not self.session.hard_lock and (now - last_detected_ts) > vg.INACTIVITY_TIMEOUT_SEC:
                         await rpc.clear()
                         presence_active = False
                         self.session.reset()

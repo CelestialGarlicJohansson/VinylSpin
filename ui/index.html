@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en" data-skin="midnight-cobalt">
 <head>
   <meta charset="utf-8">
@@ -18,6 +18,11 @@
       <button type="button" class="btn" id="missingBtn" aria-haspopup="dialog">
         Missing Records <span class="count-badge" id="missingBadge">0</span>
       </button>
+      <button type="button" class="btn" id="pickBtn" aria-haspopup="dialog">Pick from Collection</button>
+      <span class="lock-badge" id="lockBadge" hidden>
+        <span id="lockText">Locked</span>
+        <button type="button" class="btn btn-sm" id="unlockBtn">Unlock</button>
+      </span>
       <div class="toolbar-end">
         <label class="skin-field" for="skinSelect">
           Skin
@@ -122,6 +127,7 @@
     <footer class="statusbar">
       <span class="lead"><span class="glyph" aria-hidden="true">&#9888;</span>Status Log:</span>
       <span class="status-msg tnum" id="statusMsg" aria-live="polite"></span>
+      <button type="button" class="link-btn" id="logCopy" title="Copy every status log line to the clipboard">Copy Log</button>
       <button type="button" class="link-btn" id="logToggle" aria-expanded="false" aria-controls="logPanel">Expand Log &#9660;</button>
     </footer>
   </div>
@@ -140,6 +146,33 @@
         <button type="button" class="btn" id="missingDismiss">Dismiss</button>
         <span class="spacer"></span>
         <button type="button" class="btn" id="missingDone">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Collection picker modal (Phase 1 manual lock) -->
+  <dialog class="modal modal-wide" id="pickDlg" aria-labelledby="pickTitle">
+    <div class="card-head caps">
+      <span id="pickTitle">Pick from Collection</span>
+      <button type="button" class="btn btn-sm" id="pickClose" aria-label="Close dialog">&times;</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-note">Lock to a release you own. Heard tracks from other releases are ignored until you unlock.</p>
+      <input class="input" id="pickSearch" type="search" placeholder="Search artist or title" aria-label="Search your collection" autocomplete="off">
+      <div class="modal-list" id="pickResults" role="listbox" aria-label="Collection results"></div>
+      <div class="pick-detail" id="pickDetail" hidden>
+        <div class="pick-head" id="pickHead"></div>
+        <div class="track-scroll pick-tracks">
+          <table class="tracks">
+            <thead><tr><th class="col-num">#</th><th>Title</th></tr></thead>
+            <tbody id="pickTracks"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-go" id="pickLock" disabled>Lock to this release</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="pickDone">Close</button>
       </div>
     </div>
   </dialog>

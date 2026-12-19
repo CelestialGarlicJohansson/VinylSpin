@@ -1135,6 +1135,51 @@ dialog.modal form.modal-body {
 }
 
 
+/* ---------- Collection picker + manual lock (Phase 1) ---------- */
+dialog.modal.modal-wide {
+  width: min(760px, 94vw);
+}
+
+.lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 2px 4px 2px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.lock-badge[hidden] {
+  display: none;
+}
+
+.pick-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+}
+
+.pick-head {
+  color: var(--accent);
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pick-tracks {
+  max-height: 220px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius);
+}
+
 /* ---------- Desktop bridge additions ---------- */
 [hidden] { display: none !important; }
 
@@ -1160,4 +1205,13 @@ dialog.modal form.modal-body {
 
 
 .art-canvas { height: auto; }
+
+
+/* Status log: text can be selected and copied (Ctrl+A selects the log only). */
+.logpanel,
+.logline,
+.status-msg {
+  user-select: text;
+  -webkit-user-select: text;
+}
 

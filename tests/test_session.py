@@ -336,11 +336,18 @@ class NonDiscogsBlockTests(unittest.TestCase):
         self.assertFalse(d.is_new)
         self.assertEqual(d.reason, "not_in_discogs")
 
-    def test_local_fp_guess_is_blocked_even_with_collection_match(self):
+    def test_local_fp_match_in_collection_needs_two_hits_then_confirms(self):
+        d1 = observe_detection(self.s, "hn::intro", "Hall & Nash", self.HALL_NASH, "local_fp", now=0)
+        self.assertFalse(d1.confirmed)
+        self.assertEqual((d1.reason, d1.hits, d1.required), ("pending", 1, 2))
+        d2 = observe_detection(self.s, "hn::intro", "Hall & Nash", self.HALL_NASH, "local_fp", now=15)
+        self.assertTrue(d2.confirmed and d2.is_new)
+        self.assertEqual(d2.reason, "repeat_hits")
+        self.assertEqual(self.s.lock_release_id, 22896725)
+
+    def test_local_fp_without_collection_match_is_blocked(self):
         for t in (0, 15, 30):
-            d = observe_detection(
-                self.s, "hn::intro", "Hall & Nash", self.HALL_NASH, "local_fp", now=t
-            )
+            d = observe_detection(self.s, "hn::intro", "Hall & Nash", None, "local_fp", now=t)
             self.assertFalse(d.is_new)
             self.assertEqual(d.reason, "not_in_discogs")
 
@@ -366,6 +373,102 @@ class NonDiscogsBlockTests(unittest.TestCase):
         self.s.confirm_manual("hn::intro", "Hall & Nash", release_id=22896725)
         self.assertEqual(self.s.last_track_key, "hn::intro")
         self.assertEqual(self.s.lock_source, "manual")
+
+
+class HardLockTests(unittest.TestCase):
+    """Phase 1 picker lock: a locked release refuses every other release, with no side effects."""
+
+    BOOTLEG = {"id": 900, "matched_track": "Schism"}  # Pepsi Challenge Vol. 1 (the locked release)
+    STUDIO = {"id": 100, "matched_track": "Schism"}  # Studio album that also has a "Schism"
+
+    def setUp(self):
+        self.s = SessionState(WINDOW)
+        self.s.set_hard_lock(900, "tool::schism", "Tool")
+
+    def test_set_hard_lock_locks_and_reports_manual_source(self):
+        self.assertTrue(self.s.hard_lock)
+        self.assertEqual(self.s.lock_release_id, 900)
+        self.assertEqual(self.s.lock_source, "manual")
+
+    def test_other_release_is_refused_with_no_side_effects(self):
+        for t in (0, 15, 30, 45, 60):  # More than the 3 hits a normal lock would ever need.
+            d = observe_detection(self.s, "tool::schism", "Tool", self.STUDIO, "shazam", now=t)
+            self.assertFalse(d.confirmed)
+            self.assertFalse(d.is_new)
+            self.assertEqual(d.reason, "locked_out")
+        self.assertEqual(self.s.lock_release_id, 900)
+        self.assertEqual(self.s.last_track_key, "tool::schism")
+        self.assertEqual(self.s.pending_count, 0)
+
+    def test_locked_out_breaks_the_consecutive_chain(self):
+        other = {"id": 100, "matched_track": "Intro"}
+        observe_detection(self.s, "tool::intro", "Tool", {"id": 900, "matched_track": "Intro"}, "shazam", now=0)
+        observe_detection(self.s, "tool::x", "Tool", other, "shazam", now=15)
+        self.assertEqual(self.s.pending_count, 0)
+
+    def test_same_release_track_change_is_still_instant(self):
+        d = observe_detection(self.s, "tool::rt", "Tool", {"id": 900, "matched_track": "Rain"}, "shazam", now=15)
+        self.assertTrue(d.confirmed and d.is_new)
+        self.assertEqual(self.s.lock_release_id, 900)
+
+    def test_local_fp_guess_on_other_release_is_refused(self):
+        d = observe_detection(self.s, "tool::x", "Tool", self.STUDIO, "local_fp", now=0)
+        self.assertEqual(d.reason, "locked_out")  # Under a picker lock, a learned match on another release is refused.
+        self.assertEqual(self.s.lock_release_id, 900)
+
+    def test_unmatched_detection_is_still_not_in_discogs_under_lock(self):
+        d = observe_detection(self.s, "x::y", "X", None, "shazam", now=0)
+        self.assertEqual(d.reason, "not_in_discogs")
+        self.assertEqual(self.s.lock_release_id, 900)
+
+    def test_stop_start_reset_keeps_the_picker_lock(self):
+        self.s.reset()
+        self.assertTrue(self.s.hard_lock)
+        self.assertEqual(self.s.lock_release_id, 900)
+        d = observe_detection(self.s, "tool::schism", "Tool", self.STUDIO, "shazam", now=0)
+        self.assertEqual(d.reason, "locked_out")
+
+    def test_release_hard_lock_restores_normal_matching(self):
+        self.s.release_hard_lock()
+        self.assertFalse(self.s.hard_lock)
+        self.assertIsNone(self.s.lock_release_id)
+        self.assertEqual(self.s.lock_source, "")
+        # A different track from another release now confirms immediately, as before the lock existed.
+        d1 = observe_detection(self.s, "other::rain", "Other", {"id": 100, "matched_track": "Rain"}, "shazam", now=0)
+        self.assertTrue(d1.confirmed and d1.is_new)
+        self.assertEqual(self.s.lock_release_id, 100)
+
+    def test_unlock_keeps_the_last_track_as_unchanged(self):
+        # The locked track stays the "current" track, so re-hearing it is not a new scrobble.
+        self.s.release_hard_lock()
+        d = observe_detection(self.s, "tool::schism", "Tool", self.STUDIO, "shazam", now=0)
+        self.assertTrue(d.confirmed)
+        self.assertFalse(d.is_new)
+
+    def test_reset_after_unlock_clears_the_lock(self):
+        self.s.release_hard_lock()
+        self.s.reset()
+        self.assertIsNone(self.s.lock_release_id)
+
+    def test_stop_start_keeps_the_confirmed_track_under_lock(self):
+        # Start Listening calls reset(); the locked record is still on the platter, so the track stays known.
+        self.s.observe("tool::schism", "Tool", discogs_confirmed=True, release_id=900, now=0)
+        self.s.reset()
+        self.assertEqual(self.s.last_track_key, "tool::schism")
+        self.assertTrue(self.s.hard_lock)
+
+    def test_unlock_clears_the_confirmed_track(self):
+        self.s.confirm_manual("tool::schism", "Tool", release_id=900)
+        self.s.release_hard_lock()
+        self.assertEqual(self.s.last_track_key, "tool::schism")  # Kept until the next detection, as before.
+        self.s.reset()
+        self.assertEqual(self.s.last_track_key, "")  # Not locked any more: a normal Start forgets it.
+
+    def test_default_session_has_no_hard_lock(self):
+        fresh = SessionState(WINDOW)
+        self.assertFalse(fresh.hard_lock)
+        d = observe_detection(fresh, "tool::schism", "Tool", self.STUDIO, "shazam", now=0)
+        self.assertTrue(d.confirmed)
 
 
 if __name__ == "__main__":

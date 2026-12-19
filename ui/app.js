@@ -1,4 +1,4 @@
-﻿/* ==========================================================================
+/* ==========================================================================
    VinylSpin UI. In the desktop app (pywebview) every action goes through
    window.pywebview.api.* and every update arrives via VinylBridge.onEvent().
    Opened in a plain browser there is no backend, so a tiny mock (see the
@@ -42,7 +42,6 @@
     peek: false,           // viewing a side other than the one spinning
     sel: null,
     scrobbled: {},         // "releaseId:index" -> true
-    detectedAt: 0,         // Date.now() of the last detection (elapsed clock)
     level: FLAT_DB,
     syncing: false,
     coffeeUrl: '',
@@ -93,6 +92,55 @@
     while (panel.children.length > 200) { panel.removeChild(panel.firstChild); }
     panel.scrollTop = panel.scrollHeight;
   }
+  // One line per log entry, "HH:MM:SS message", in the order shown.
+  function logTextOf(panel) {
+    return Array.prototype.map.call(panel.querySelectorAll('.logline'), function (row) {
+      var t = row.querySelector('time');
+      var s = row.querySelector('span');
+      return (t ? t.textContent + ' ' : '') + (s ? s.textContent : '');
+    }).join('\n');
+  }
+  // Clipboard API first; a hidden textarea + execCommand fallback for WebViews that block the API.
+  function copyText(text, onDone, onFail) {
+    function fallback() {
+      var box = document.createElement('textarea');
+      box.value = text;
+      box.setAttribute('readonly', '');
+      box.style.position = 'fixed';
+      box.style.opacity = '0';
+      document.body.appendChild(box);
+      box.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(box);
+      if (ok) { onDone(); } else { onFail(); }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(onDone, fallback);
+    } else {
+      fallback();
+    }
+  }
+  function copyLog() {
+    var panel = $('logPanel');
+    var text = logTextOf(panel);
+    var count = panel.querySelectorAll('.logline').length;
+    if (!count) { logLine('info', 'Nothing to copy yet: the status log is empty'); return; }
+    copyText(
+      text,
+      function () { logLine('ok', 'Copied ' + count + ' status log lines to the clipboard'); },
+      function () { logLine('bad', 'Could not copy the status log'); }
+    );
+  }
+  // Ctrl+A while the log has focus selects only the log text, not the whole page.
+  function selectLogText(panel) {
+    var range = document.createRange();
+    range.selectNodeContents(panel);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
   function setLogOpen(open) {
     $('logPanel').hidden = !open;
     $('logToggle').setAttribute('aria-expanded', String(open));
@@ -241,19 +289,16 @@
     setPill('pillDiscord', s.discord);
   }
 
-  function elapsedText() {
-    return state.detectedAt ? 'Detected ' + fmt((Date.now() - state.detectedAt) / 1000) + ' ago' : '';
-  }
-
   function updateNow() {
     var n = state.now;
     var t = state.cur >= 0 ? tracks()[state.cur] : null;
     var art = $('art');
     if (!n) {
+      var waiting = state.locked && state.locked.waiting;
       $('nowHead').textContent = 'Now Spinning';
-      $('nowTitle').textContent = 'Nothing detected yet';
-      $('nowAlbum').textContent = '';
-      $('nowSub').textContent = '';
+      $('nowTitle').textContent = waiting ? 'Waiting for a track' : 'Nothing detected yet';
+      $('nowAlbum').textContent = waiting ? state.locked.artist + ' \u2014 ' + state.locked.title : '';
+      $('nowSub').textContent = waiting ? 'Locked to this release. Double-click a track, or wait for one to be heard.' : '';
       $('discogsLink').hidden = true;
       $('metaFormat').textContent = '\u2014';
       $('metaMatch').textContent = 'Source: \u2014';
@@ -265,7 +310,7 @@
     $('nowHead').textContent = 'Now Spinning: ' + n.artist + ' \u2014 ' + n.track;
     $('nowTitle').textContent = n.track;
     $('nowAlbum').textContent = n.artist + ' \u2014 ' + n.album + (n.year ? ' (' + n.year + ')' : '');
-    $('nowSub').textContent = (t ? t.side + ', Track ' + t.pos + ' \u00B7 ' : '') + elapsedText();
+    $('nowSub').textContent = (t ? t.side + ', Track ' + t.pos : '');
     var link = $('discogsLink');
     link.hidden = !n.discogs_url;
     link.dataset.url = n.discogs_url || '';
@@ -308,7 +353,6 @@
     var prevSide = activeSide();
     state.now = n;
     state.cur = n && n.track_index >= 0 ? n.track_index : -1;
-    state.detectedAt = Date.now();
     state.sel = null;
     clearPeek();
     var side = activeSide();
@@ -357,6 +401,9 @@
         }
         break;
       case 'sync': applySync(d); break;
+      case 'locked': state.locked = d; renderLock(); break;
+      // A confirmed track (now event) replaces the waiting text via updateNow().
+      case 'unlocked': state.locked = null; renderLock(); break;
       default: break;
     }
   }
@@ -550,6 +597,103 @@
     if (m) { call('search_discogs', m.artist, m.album || m.track).then(report); }
   }
 
+  /* ---------- Collection picker + manual lock (Phase 1) ---------- */
+  var pick = { rows: [], selected: null, detail: null, timer: null };
+
+  function renderLock() {
+    var on = !!state.locked;
+    $('lockBadge').hidden = !on;
+    if (on) { $('lockText').textContent = 'Locked: ' + state.locked.artist + ' \u2014 ' + state.locked.title; }
+    updateNow();
+  }
+
+  function pickSearch() {
+    var q = $('pickSearch').value;
+    call('search_collection', q).then(function (rows) {
+      pick.rows = Array.isArray(rows) ? rows : [];
+      renderPickResults();
+    });
+  }
+
+  function renderPickResults() {
+    var box = $('pickResults');
+    box.textContent = '';
+    if (!pick.rows.length) {
+      box.appendChild(el('div', 'empty-state', $('pickSearch').value ? 'No matches in your collection' : 'Type to search your collection'));
+      return;
+    }
+    pick.rows.forEach(function (r) {
+      var on = pick.selected === r.id;
+      var row = el('div', 'mrow' + (on ? ' is-selected' : ''));
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(on));
+      row.tabIndex = 0;
+      var label = r.artist + ' \u2014 ' + r.title;
+      row.appendChild(el('span', 'name', label));
+      var meta = [r.year, r.format, r.label, r.catno].filter(Boolean).join(' \u00B7 ');
+      row.appendChild(el('span', 'reason', meta));
+      row.addEventListener('click', function () { pickRelease(r); });
+      row.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickRelease(r); }
+      });
+      box.appendChild(row);
+    });
+  }
+
+  // Load the picked release's tracklist into the dialog (no lock yet). Uses the same grouping as the main list.
+  function pickRelease(r) {
+    pick.selected = r.id;
+    renderPickResults();
+    call('preview_release', r.id).then(function (tl) {
+      pick.detail = tl && tl.tracks ? tl : null;
+      $('pickDetail').hidden = !pick.detail;
+      $('pickLock').disabled = !pick.detail;
+      if (!pick.detail) { logLine('warn', 'That release has no tracklist to lock to'); return; }
+      $('pickHead').textContent = pick.detail.artist + ' \u2014 ' + pick.detail.title + (pick.detail.year ? ' (' + pick.detail.year + ')' : '');
+      renderPickTracks();
+    });
+  }
+
+  function renderPickTracks() {
+    var body = $('pickTracks');
+    body.textContent = '';
+    if (!pick.detail) { return; }
+    pick.detail.tracks.forEach(function (t) {
+      var row = el('tr', 'trow');
+      row.tabIndex = 0;
+      row.dataset.i = String(t.i);
+      row.appendChild(el('td', 'col-num tnum', t.pos + '. ' + t.side));
+      row.appendChild(el('td', null, t.title));
+      row.addEventListener('dblclick', function () { lockRelease(t.i); });
+      row.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); lockRelease(t.i); } });
+      body.appendChild(row);
+    });
+  }
+
+  function lockRelease(trackIndex) {
+    if (!pick.selected) { return; }
+    var index = typeof trackIndex === 'number' ? trackIndex : null;
+    call('lock_release', pick.selected, index).then(function (res) {
+      if (res && res.ok) { hideModal('pickDlg', 'btnSettings'); }
+      report(res, 'Locked to the selected release');
+    });
+  }
+
+  function unlockRelease() {
+    call('unlock_release').then(function (res) { report(res, 'Unlocked: automatic detection is back on'); });
+  }
+
+  function openPicker() {
+    pick.selected = null;
+    pick.detail = null;
+    $('pickDetail').hidden = true;
+    $('pickLock').disabled = true;
+    $('pickSearch').value = '';
+    renderPickResults();
+    showModal('pickDlg');
+    $('pickSearch').focus();
+  }
+
   /* ---------- Settings modal ---------- */
   var SECRET_FIELDS = { setLfmSecret: 'LASTFM_API_SECRET', setLfmSession: 'LASTFM_SESSION_KEY', setLbToken: 'LISTENBRAINZ_TOKEN', setDiscogsToken: 'DISCOGS_TOKEN' };
   var PLAIN_FIELDS = {
@@ -611,11 +755,8 @@
 
   /* ---------- Animation loop ---------- */
   var lastPoll = 0;
-  var lastSecond = -1;
   function frame(now) {
     if (now - lastPoll >= 50) { lastPoll = now; pollLevel(); }
-    var s = Math.floor(now / 1000);
-    if (s !== lastSecond) { lastSecond = s; if (state.now) { updateNow(); } }
     drawWave(now);
     requestAnimationFrame(frame);
   }
@@ -633,6 +774,14 @@
     on('btnFollow', 'click', followNow);
     on('skinSelect', 'change', function (e) { setSkin(e.target.value); });
     on('logToggle', 'click', function () { setLogOpen($('logPanel').hidden); });
+    on('logCopy', 'click', copyLog);
+    $('logPanel').tabIndex = 0;  // Focusable so Ctrl+A can be scoped to the log.
+    on('logPanel', 'keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
+        e.preventDefault();
+        selectLogText(this);
+      }
+    });
     $('tabs').addEventListener('keydown', function (e) {
       var d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
       if (!d) { return; }
@@ -650,6 +799,14 @@
     on('btnOpenDataFolder', 'click', function () { call('open_data_folder').then(report); });
     on('btnGetLfmSession', 'click', beginLastfmAuth);
     on('btnFinishLfm', 'click', finishLastfmAuth);
+
+    on('pickBtn', 'click', openPicker);
+    on('unlockBtn', 'click', unlockRelease);
+    on('pickSearch', 'input', function () { clearTimeout(pick.timer); pick.timer = setTimeout(pickSearch, 180); });
+    on('pickLock', 'click', function () { lockRelease(null); });
+    on('pickClose', 'click', function () { hideModal('pickDlg', 'pickBtn'); });
+    on('pickDone', 'click', function () { hideModal('pickDlg', 'pickBtn'); });
+    on('pickDlg', 'click', function (e) { if (e.target === e.currentTarget) { hideModal('pickDlg', 'pickBtn'); } });
 
     on('missingBtn', 'click', openMissing);
     on('missingClose', 'click', function () { hideModal('missingDlg', 'missingBtn'); });
@@ -674,10 +831,11 @@
     applyServices(s.services);
     state.coffeeUrl = s.coffee_url || '';
     state.scrobbled = {};
+    state.locked = s.locked || null;
+    renderLock();
     state.tl = s.tracklist || null;
     state.now = s.now || null;
     state.cur = state.now && state.now.track_index >= 0 ? state.now.track_index : -1;
-    state.detectedAt = state.now ? Date.now() : 0;
     state.side = activeSide();
     (s.log || []).forEach(function (l) { logLine(l.level || 'info', l.message, l.time); });
     applySync(s.sync || { running: false });
@@ -739,6 +897,10 @@
         manual_match: function (i) { emit({ event: 'now', data: { artist: tl.artist, track: tl.tracks[i].title, album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'manual', track_index: i, side: tl.tracks[i].side } }); emit({ event: 'scrobbled', data: { release_id: 1, track_index: i } }); return ok(); },
         sync_discogs: function () { emit({ event: 'sync', data: { running: true, current: 3, total: 10, label: 'Fetching tracklists' } }); setTimeout(function () { emit({ event: 'sync', data: { running: false, count: 144, username: 'mock' } }); }, 1500); return ok(); },
         get_level: function () { return level; },
+        search_collection: function () { return []; },
+        preview_release: function () { return null; },
+        lock_release: ok,
+        unlock_release: ok,
         get_missing_records: function () { return [{ key: 'a', artist: 'Radiohead', album: 'OK Computer', track: 'Airbag', first_spun: '' }]; },
         remove_missing_records: function () { return { ok: true, removed: 1, rows: [] }; },
         get_settings: function () { return { values: { RECORD_SECONDS: '12', LISTEN_INTERVAL_SEC: '15', SCROBBLE_COOLDOWN_SEC: '240', DISCORD_APP_ID: '1' }, secrets: { DISCOGS_TOKEN: true } }; },

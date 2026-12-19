@@ -49,18 +49,24 @@ class SessionState:
     def __init__(self, confirm_window_sec: float):
         self.confirm_window_sec = float(confirm_window_sec)
         self._lock = threading.RLock()
+        self.hard_lock = False  # Picker lock: other releases are refused outright (see observe).
         self.reset()
 
     def reset(self) -> None:
-        """Forget everything (Stop/Start, inactivity timeout)."""
+        """Forget the spin (Stop/Start, inactivity timeout).
+
+        Under a picker lock the release lock AND the confirmed track survive: the record is still on the
+        platter after Stop/Start, so the locked track stays known. Only release_hard_lock() clears them.
+        """
         with self._lock:
-            self.last_track_key = ""
-            self.last_artist = ""
             self.pending_key = ""
             self.pending_ts = 0.0
             self.pending_count = 0
-            self.lock_release_id: int | str | None = None
-            self.lock_source = ""  # "" (no lock) | "detected" | "manual"
+            if not self.hard_lock:
+                self.last_track_key = ""
+                self.last_artist = ""
+                self.lock_release_id = None
+                self.lock_source = ""  # "" (no lock) | "detected" | "manual"
 
     def _clear_pending(self) -> None:
         self.pending_key = ""
@@ -136,6 +142,19 @@ class SessionState:
         with self._lock:
             self._commit(track_key, artist, release_id, "manual")
 
+    def set_hard_lock(self, release_id: int | str, track_key: str = "", artist: str = "") -> None:
+        """Picker lock: stay on ``release_id``; candidates from any other release are refused."""
+        with self._lock:
+            self.hard_lock = True
+            self._commit(track_key, artist, release_id, "manual")
+
+    def release_hard_lock(self) -> None:
+        """Unlock: back to full auto-detection. The spin state is kept until the next detection."""
+        with self._lock:
+            self.hard_lock = False
+            self.lock_release_id = None
+            self.lock_source = ""
+
 
 def observe_detection(
     session: SessionState,
@@ -151,13 +170,22 @@ def observe_detection(
     album-only match, or a LocalFP guess) is reported as ``reason="not_in_discogs"``, never confirmed,
     and breaks the consecutive-hit chain. The caller must not scrobble, log, or learn from it.
     """
-    if not is_discogs_confirmed(match, source):
+    if not match or match.get("id") is None:
         session.observe_miss()
         return Decision(False, False, "not_in_discogs", 0)
+    if not is_discogs_confirmed(match, source) and (source or "") != "local_fp":
+        session.observe_miss()
+        return Decision(False, False, "not_in_discogs", 0)
+    if session.hard_lock and str(match.get("id")) != str(session.lock_release_id):
+        # Picker lock: another release (including a studio album named in a live recording) is refused.
+        session.observe_miss()
+        return Decision(False, False, "locked_out", 0)
+    # A learned (local_fp) match points at a release in your collection, so it may count, but it is never
+    # Discogs-confirmed: it needs REQUIRED_HITS consecutive samples like any other unconfirmed candidate.
     return session.observe(
         track_key,
         artist,
-        discogs_confirmed=True,
+        discogs_confirmed=is_discogs_confirmed(match, source),
         release_id=match.get("id"),
         now=now,
     )

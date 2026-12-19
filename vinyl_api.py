@@ -103,6 +103,7 @@ class VinylApi:
             "status": eng.status,
             "services": eng.services(),
             "tracklist": eng.tracklist,
+            "locked": eng.locked_release(),
             "now": now,
             "sync": sync,
             "collection_count": len(eng.collection),
@@ -141,6 +142,20 @@ class VinylApi:
 
     def manual_match(self, index) -> dict:
         return self._engine.manual_match(index)
+
+    # ---- collection picker (Phase 1) -----------------------------------------------------------
+    def search_collection(self, query) -> list[dict]:
+        return self._engine.search_collection(str(query or ""))
+
+    def preview_release(self, release_id) -> dict | None:
+        return self._engine.preview_release(release_id)
+
+    def lock_release(self, release_id, track_index=None) -> dict:
+        idx = None if track_index is None else track_index
+        return self._engine.lock_release(release_id, idx)
+
+    def unlock_release(self) -> dict:
+        return self._engine.unlock()
 
     # ---- links ----------------------------------------------------------------------------------
     def open_url(self, url) -> dict:

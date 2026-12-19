@@ -48,6 +48,21 @@ class FakeEngine:
     def shutdown(self):
         pass
 
+    def search_collection(self, query):
+        return []
+
+    def lock_release(self, release_id, track_index=None):
+        return {"ok": True}
+
+    def unlock(self):
+        return {"ok": True}
+
+    def locked_release(self):
+        return None
+
+    def preview_release(self, release_id):
+        return None
+
 
 class ApiTests(unittest.TestCase):
     def setUp(self):
@@ -134,6 +149,25 @@ class ApiTests(unittest.TestCase):
 
     def test_lastfm_finish_requires_begin(self):
         self.assertFalse(self.api.lastfm_finish_auth()["ok"])
+
+    def test_picker_api_is_public_and_delegates_to_engine(self):
+        public = [n for n in dir(self.api) if not n.startswith("_")]
+        for name in ("search_collection", "lock_release", "unlock_release"):
+            self.assertIn(name, public)
+        with mock.patch.object(self.api._engine, "search_collection", return_value=[{"id": 7}]) as s:
+            self.assertEqual(self.api.search_collection("tool"), [{"id": 7}])
+            s.assert_called_once_with("tool")
+        with mock.patch.object(self.api._engine, "lock_release", return_value={"ok": True}) as lock:
+            self.assertTrue(self.api.lock_release(7, 2)["ok"])
+            lock.assert_called_once_with(7, 2)
+        with mock.patch.object(self.api._engine, "unlock", return_value={"ok": True}) as unlock:
+            self.assertTrue(self.api.unlock_release()["ok"])
+            unlock.assert_called_once_with()
+
+    def test_search_collection_handles_none_query(self):
+        with mock.patch.object(self.api._engine, "search_collection", return_value=[]) as s:
+            self.api.search_collection(None)
+            s.assert_called_once_with("")
 
 
 if __name__ == "__main__":

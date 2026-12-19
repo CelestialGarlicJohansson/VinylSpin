@@ -519,7 +519,9 @@ def lastfm_post(method: str, extra_params: dict[str, str], log_fn=print) -> dict
         return None
 
 
-def scrobble_lastfm(artist: str, track: str, album: str, timestamp: int, log_fn=print) -> None:
+def scrobble_lastfm(
+    artist: str, track: str, album: str, timestamp: int, log_fn=print, album_artist: str = ""
+) -> None:
     if not (LASTFM_API_KEY and LASTFM_API_SECRET and LASTFM_SESSION_KEY):
         return
 
@@ -530,6 +532,9 @@ def scrobble_lastfm(artist: str, track: str, album: str, timestamp: int, log_fn=
     }
     if album:
         scrobble_payload["album"] = album
+    # Discogs artist of the release, so Last.fm files the scrobble under the right album (not the Shazam spelling).
+    if album_artist:
+        scrobble_payload["albumArtist"] = album_artist
 
     data = lastfm_post("track.scrobble", scrobble_payload, log_fn=log_fn)
     if data is not None:
@@ -1052,9 +1057,28 @@ def build_discord_activity(
     return kwargs
 
 
-def submit_listenbrainz(artist: str, track: str, album: str, log_fn=print) -> bool:
+def submit_listenbrainz(
+    artist: str,
+    track: str,
+    album: str,
+    log_fn=print,
+    album_artist: str = "",
+    release_id=None,
+) -> bool:
     if not LISTENBRAINZ_TOKEN:
         return False
+    track_metadata = {
+        "artist_name": artist,
+        "track_name": track,
+        "release_name": album,
+    }
+    additional_info = {"music_service": "discogs.com", "submission_client": "VinylSpin"}
+    if album_artist:
+        additional_info["release_artist_name"] = album_artist  # ListenBrainz matches releases on artist context.
+    if release_id:
+        additional_info["discogs_release_id"] = str(release_id)
+        additional_info["origin_url"] = discogs_release_url(release_id)
+    track_metadata["additional_info"] = additional_info
     try:
         resp = requests.post(
             "https://api.listenbrainz.org/1/submit-listens",
@@ -1067,11 +1091,7 @@ def submit_listenbrainz(artist: str, track: str, album: str, log_fn=print) -> bo
                 "payload": [
                     {
                         "listened_at": int(time.time()),
-                        "track_metadata": {
-                            "artist_name": artist,
-                            "track_name": track,
-                            "release_name": album,
-                        },
+                        "track_metadata": track_metadata,
                     }
                 ],
             },
