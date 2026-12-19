@@ -731,7 +731,7 @@ class VinylEngine:
                                     },
                                 )
                 elif recognized_now:
-                    self.session.observe_miss()  # A miss breaks the "2 consecutive samples" chain.
+                    self.session.observe_miss()  # Breaks the "2 consecutive samples" chain (kept while locked).
                     # A picker lock keeps Discord up: Shazam often misses bootlegs, so silence is not evidence.
                     if presence_active and not self.session.hard_lock and (now - last_detected_ts) > vg.INACTIVITY_TIMEOUT_SEC:
                         await rpc.clear()

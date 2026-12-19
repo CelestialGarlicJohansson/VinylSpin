@@ -390,6 +390,22 @@ class HardLockTests(unittest.TestCase):
         self.assertEqual(self.s.lock_release_id, 900)
         self.assertEqual(self.s.lock_source, "manual")
 
+    def test_miss_under_lock_keeps_pending_hit(self):
+        # Pepsi Challenge case: a LocalFP hit on the locked release, then Shazam returns nothing, then the hit again.
+        self.s.observe("tool::forty six", "Tool", discogs_confirmed=False, release_id=900, now=0)
+        self.s.observe_miss()
+        d = self.s.observe("tool::forty six", "Tool", discogs_confirmed=False, release_id=900, now=27)
+        self.assertTrue(d.confirmed and d.is_new)
+        self.assertEqual(d.hits, 2)
+
+    def test_miss_while_unlocked_still_clears_pending_hit(self):
+        s = SessionState(WINDOW)  # No lock: the existing rule holds.
+        s.observe("tool::forty six", "Tool", discogs_confirmed=False, release_id=900, now=0)
+        s.observe_miss()
+        d = s.observe("tool::forty six", "Tool", discogs_confirmed=False, release_id=900, now=27)
+        self.assertFalse(d.confirmed)
+        self.assertEqual(d.hits, 1)
+
     def test_other_release_is_refused_with_no_side_effects(self):
         for t in (0, 15, 30, 45, 60):  # More than the 3 hits a normal lock would ever need.
             d = observe_detection(self.s, "tool::schism", "Tool", self.STUDIO, "shazam", now=t)

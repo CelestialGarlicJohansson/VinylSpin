@@ -133,8 +133,14 @@ class SessionState:
             return REQUIRED_HITS
 
     def observe_miss(self) -> None:
-        """A sample with no detection breaks the 'consecutive' chain: drop any pending candidate."""
+        """A sample with no detection breaks the 'consecutive' chain: drop any pending candidate.
+
+        Under a picker lock a miss is kept: Shazam often returns nothing for a bootleg even when the
+        track is playing, so silence is not evidence against a pending candidate on the locked release.
+        """
         with self._lock:
+            if self.hard_lock:
+                return
             self._clear_pending()
 
     def confirm_manual(self, track_key: str, artist: str, release_id: int | str | None = None) -> None:
