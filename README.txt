@@ -26,6 +26,16 @@
    Select your microphone or turntable line-in under "Audio Input", then click
    "Start Listening".
 
+5a. LOCK TO A RECORD (OPTIONAL)
+   If VinylSpin keeps guessing the wrong track, click "Pick from Collection", choose
+   the release you are playing, and click "Lock to this release". While locked, other
+   releases are ignored. Discord stays connected while locked. Click "Unlock" in the
+   top bar to return to automatic detection.
+
+5b. SESSION LOG
+   Each run writes a text log to %APPDATA%\VinylSpin\logs. Open that folder to review
+   a session. Each file name includes the time the run started.
+
 6. WEBVIEW2 RUNTIME (IF THE WINDOW DOES NOT OPEN)
    VinylSpin shows its interface with the Microsoft Edge WebView2 runtime. Windows 10
    and 11 normally include it. If the window fails to open, install the "Evergreen
