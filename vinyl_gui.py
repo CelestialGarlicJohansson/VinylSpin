@@ -79,6 +79,9 @@ LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "15"))
 RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
 INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
 SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
+LISTENBRAINZ_TIMEOUT_SEC = 20  # Submits timed out at 10 s during live spins.
+LISTENBRAINZ_MAX_ATTEMPTS = 2  # One retry for timeouts, connection errors, and 5xx only.
+LISTENBRAINZ_RETRY_BACKOFF_SEC = 2
 
 USER_AGENT = f"VinylSpin/1.0 +{DISCOGS_USERNAME or 'user'}"
 
@@ -1057,6 +1060,46 @@ def build_discord_activity(
     return kwargs
 
 
+MUSICBRAINZ_URL_LOOKUP = "https://musicbrainz.org/ws/2/url"
+_MB_RELEASE_CACHE: dict[str, str | None] = {}
+_MB_CACHE_LOCK = threading.Lock()
+
+
+def lookup_musicbrainz_release_mbid(release_id, log_fn=print) -> str | None:
+    """MusicBrainz release MBID linked to a Discogs release id, or None when none is linked or the lookup fails.
+
+    Results are cached per process. Network or HTTP failures are not cached, so a later spin retries.
+    """
+    url = discogs_release_url(release_id)
+    if not url:
+        return None
+    with _MB_CACHE_LOCK:
+        if url in _MB_RELEASE_CACHE:
+            return _MB_RELEASE_CACHE[url]
+    try:
+        resp = requests.get(
+            MUSICBRAINZ_URL_LOOKUP,
+            params={"resource": url, "inc": "release-rels", "fmt": "json"},
+            headers={"User-Agent": USER_AGENT},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            log_fn(f"[MusicBrainz] HTTP {resp.status_code} looking up {url}")
+            return None
+        mbid = None
+        for rel in resp.json().get("relations") or []:
+            release = rel.get("release") or {}
+            if release.get("id"):
+                mbid = str(release["id"])
+                break
+    except Exception as e:
+        log_fn(f"[MusicBrainz] Lookup failed for {url}: {e}")
+        return None
+    with _MB_CACHE_LOCK:
+        _MB_RELEASE_CACHE[url] = mbid
+    return mbid
+
+
 def submit_listenbrainz(
     artist: str,
     track: str,
@@ -1075,37 +1118,60 @@ def submit_listenbrainz(
     additional_info = {"music_service": "discogs.com", "submission_client": "VinylSpin"}
     if album_artist:
         additional_info["release_artist_name"] = album_artist  # ListenBrainz matches releases on artist context.
+    release_mbid = None
     if release_id:
         additional_info["discogs_release_id"] = str(release_id)
         additional_info["origin_url"] = discogs_release_url(release_id)
+        # ListenBrainz links a listen to a release by MusicBrainz ID, not by name. Without this it guesses.
+        release_mbid = lookup_musicbrainz_release_mbid(release_id, log_fn=log_fn)
+        if release_mbid:
+            additional_info["release_mbid"] = release_mbid
     track_metadata["additional_info"] = additional_info
-    try:
-        resp = requests.post(
-            "https://api.listenbrainz.org/1/submit-listens",
-            headers={
-                "Authorization": f"Token {LISTENBRAINZ_TOKEN}",
-                "User-Agent": USER_AGENT,
-            },
-            json={
-                "listen_type": "single",
-                "payload": [
-                    {
-                        "listened_at": int(time.time()),
-                        "track_metadata": track_metadata,
-                    }
-                ],
-            },
-            timeout=10,
-        )
-        if resp.status_code in (200, 202):
-            log_fn(f"[ListenBrainz] Logged: {artist} - {track}")
-            return True
-        snippet = resp.text.strip().replace("\n", " ")[:140]
-        log_fn(f"[ListenBrainz] HTTP {resp.status_code}: {snippet}")
-        return False
-    except Exception as e:
-        log_fn(f"[ListenBrainz] Failed: {e}")
-        return False
+    log_fn(
+        f"[ListenBrainz] Release context for '{artist} - {track}': "
+        f"discogs_release_id={release_id or 'none'}, release_mbid={release_mbid or 'none'}"
+    )
+    # One listened_at for every attempt, so a retry never shifts the timestamp.
+    listened_at = int(time.time())
+    payload = {
+        "listen_type": "single",
+        "payload": [{"listened_at": listened_at, "track_metadata": track_metadata}],
+    }
+    last_error = ""
+    for attempt in range(1, LISTENBRAINZ_MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.post(
+                "https://api.listenbrainz.org/1/submit-listens",
+                headers={
+                    "Authorization": f"Token {LISTENBRAINZ_TOKEN}",
+                    "User-Agent": USER_AGENT,
+                },
+                json=payload,
+                timeout=LISTENBRAINZ_TIMEOUT_SEC,
+            )
+            if resp.status_code in (200, 202):
+                log_fn(f"[ListenBrainz] Logged: {artist} - {track}")
+                return True
+            snippet = resp.text.strip().replace("\n", " ")[:140]
+            last_error = f"HTTP {resp.status_code}: {snippet}"
+            if resp.status_code < 500:
+                # Client errors (bad token, bad payload) will not succeed on retry.
+                log_fn(f"[ListenBrainz] {last_error}")
+                return False
+        except requests.RequestException as e:
+            # Timeouts and connection errors are retryable.
+            last_error = str(e)
+        except Exception as e:
+            log_fn(f"[ListenBrainz] Failed: {e}")
+            return False
+        if attempt < LISTENBRAINZ_MAX_ATTEMPTS:
+            log_fn(f"[ListenBrainz] Attempt {attempt} failed ({last_error}); retrying in {LISTENBRAINZ_RETRY_BACKOFF_SEC}s.")
+            time.sleep(LISTENBRAINZ_RETRY_BACKOFF_SEC)
+    log_fn(
+        f"[ListenBrainz] Lost spin: {artist} - {track} "
+        f"(release Discogs id {release_id or 'none'}) after {LISTENBRAINZ_MAX_ATTEMPTS} attempts: {last_error}"
+    )
+    return False
 
 
 def record_audio_snippet(
