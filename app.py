@@ -28,7 +28,18 @@ def _dark_titlebar(window) -> None:
         pass  # Never let a title bar tweak crash the app
 
 
+def _own_taskbar_icon() -> None:
+    """Run from source, Windows shows Python's logo in the taskbar unless the program has its own ID."""
+    if sys.platform != "win32" or getattr(sys, "frozen", False):
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CelestialGarlicJohansson.VinylSpin")
+    except Exception:
+        pass  # Only cosmetic
+
+
 def main() -> None:
+    _own_taskbar_icon()
     api = VinylApi()
     window = webview.create_window(
         title="VinylSpin",
@@ -40,7 +51,7 @@ def main() -> None:
     )
     api._attach(window)
     window.events.shown += lambda: _dark_titlebar(window)
-    webview.start()
+    webview.start(icon=str(ui_dir() / "icon.ico"))
 
 
 if __name__ == "__main__":
