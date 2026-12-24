@@ -183,7 +183,7 @@ class PickerLockTests(unittest.TestCase):
         self.assertEqual(self.eng.tracklist["release_id"], 22896725)
         self.assertEqual(self.eng.tracklist["sides"], ["Side A", "Side B"])
         self.assertIn(
-            ("locked", {"release_id": 22896725, "title": "Hall & Nash", "artist": "Westside Gunn & Conway", "waiting": True}),
+            ("locked", {"release_id": 22896725, "title": "Hall & Nash", "artist": "Westside Gunn & Conway", "art_url": "", "waiting": True}),
             self.events,
         )
 
@@ -359,7 +359,7 @@ class PickerLockTests(unittest.TestCase):
         self.eng.lock_release(22896725)
         self.assertEqual(
             self.eng.locked_release(),
-            {"release_id": 22896725, "artist": "Westside Gunn & Conway", "title": "Hall & Nash", "waiting": True},
+            {"release_id": 22896725, "artist": "Westside Gunn & Conway", "title": "Hall & Nash", "art_url": "", "waiting": True},
         )
         self.eng.unlock()
         self.assertIsNone(self.eng.locked_release())

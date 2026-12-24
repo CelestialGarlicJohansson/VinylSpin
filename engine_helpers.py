@@ -66,7 +66,10 @@ def build_tracklist(match: dict | None) -> dict | None:
             previous_side = side  # Only explicit positions seed inheritance (same rule as the Tk tracklist).
         if side not in sides:
             sides.append(side)
-        tracks.append({"i": len(tracks), "side": side, "pos": pos.strip() or str(idx + 1), "title": title})
+        track = {"i": len(tracks), "side": side, "pos": pos.strip() or str(idx + 1), "title": title}
+        if entry.get("artist") and (match.get("by_tracks") or vg._is_compilation(match)):
+            track["artist"] = entry["artist"]
+        tracks.append(track)
     if not tracks:
         return None
     return {
@@ -174,10 +177,12 @@ def learn_progress_message(learned: int, cap: int = LEARN_SAMPLES_PER_TRACK) -> 
     return f"[Audio] Learning the locked track ({learned}/{cap} samples)..."
 
 
-def gate_message(hard_lock: bool, confirmed: bool, recognize: bool, forced: bool) -> str:
+def gate_message(hard_lock: bool, confirmed: bool, recognize: bool, forced: bool, seeking: bool = False) -> str:
     """Per-cycle log line that shows why this cycle recognizes or learns."""
     if forced:
         why = "Sample Now forced one recognition cycle"
+    elif hard_lock and confirmed and seeking:
+        why = "locked, listening for the next track"
     elif hard_lock and confirmed:
         why = "locked track is known, so recognition is skipped"
     elif hard_lock:

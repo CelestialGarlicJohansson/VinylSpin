@@ -870,6 +870,11 @@ a.btn {
   text-overflow: ellipsis;
 }
 
+.title-wrap .by {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
 .leader {
   flex: 1;
   min-width: 12px;

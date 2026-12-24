@@ -60,6 +60,9 @@ class FakeEngine:
     def locked_release(self):
         return None
 
+    def follow_state(self):
+        return {"state": "off"}
+
     def off_collection_prompt(self):
         return None
 

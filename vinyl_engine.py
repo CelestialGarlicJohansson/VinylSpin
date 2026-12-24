@@ -8,6 +8,7 @@ rebinds them.
 from __future__ import annotations
 
 import asyncio
+import collections
 import functools
 import os
 import threading
@@ -15,6 +16,7 @@ import time
 from datetime import datetime
 
 from dotenv import set_key
+import numpy as np
 from shazamio import Shazam
 
 import media_format
@@ -40,12 +42,16 @@ from engine_helpers import (
     should_learn,
     should_recognize,
 )
+from album_follow import AlbumClock, parse_length
 from off_collection import HeardTrack, OffCollectionState, OffRecord, off_track_key, same_artist
 from vinyl_session import SessionState, observe_detection
 
 LEVEL_STALE_SEC = 0.4  # A level older than this means no capture is running: the meter reads flat.
 FLAT_DB = -120.0
 DISC_CHANGE_SILENCE_SEC = 20.0  # Two silent samples in a row: the record was probably changed or flipped.
+FOLLOW_CHECK_SEC = 30.0  # While following, ask Shazam this often whether the disc is still where we think it is.
+FOLLOW_TOLERANCE_SEC = 45.0  # Tracks of a mix overlap: the neighbour this close to a change proves nothing.
+CAPTURE_STALL_SEC = 10.0  # No audio blocks for this long: the input device is gone.
 MIX_TRACKS = 6  # Latest unowned tracks compared to work out which mix or compilation is playing.
 
 
@@ -85,6 +91,15 @@ class VinylEngine:
         self._level_ts = 0.0
         # Picker-lock learning: the confirmed track the next snippets are saved under (None when not learning).
         self._learn: dict | None = None
+        # Following a locked album by the clock (see album_follow). None when not following.
+        self._follow: AlbumClock | None = None
+        self._follow_match: dict | None = None
+        self._follow_pending: tuple | None = None  # Scrobble of the current track, held until enough was heard.
+        self._follow_vote = -1  # Another track Shazam named at the last check; twice in a row moves there.
+        self._clicked: tuple | None = None  # (release id, track index, time) of the last click under a lock.
+        self._seek = False  # Locked, but the position is unknown: keep recognizing instead of going idle.
+        self._sound_since: float | None = None  # When sound came back after silence.
+        self._last_hit_ts = 0.0  # Last sample that heard the confirmed track.
         self._sample_forced = False  # Sample Now forces one recognition cycle even while a locked track is known.
 
     # ---- plumbing -------------------------------------------------------------------------------
@@ -371,7 +386,27 @@ class VinylEngine:
             return {"ok": False, "error": "Unknown track."}
         if match.get("off_collection"):
             return self._manual_off_collection(match, entry["title"])
+        now = time.time()
+        self.wake_event.set()  # Wakes the loop if it is idle after learning a previous track.
+        scrobble_args = self._confirm_entry(match, entry, "manual", now)
+        if scrobble_args is None:
+            return {"ok": False, "error": "Release has no artist/title."}
+        if self.session.hard_lock:
+            self._clicked = (match.get("id"), entry["i"], now)
+            self._start_follow(match, entry["i"], now)
+            if self._follow is not None and self.is_listening():
+                # Scrobbled once enough of it was heard, so a slip of the mouse can still be corrected.
+                self._follow_pending, self._follow.scrobbled = scrobble_args, False
+                return {"ok": True}
+        fp_copy = vg.fresh_manual_fingerprint(self.latest_fingerprint, self.latest_fingerprint_ts, now)
+        threading.Thread(target=self._manual_side_effects, args=(fp_copy, *scrobble_args), daemon=True).start()
+        return {"ok": True}
 
+    def _confirm_entry(self, match: dict, entry: dict, source: str, started_at: float) -> tuple | None:
+        """Make a tracklist row the current track: session, Now Spinning, and Discord.
+
+        Returns the arguments for ``_manual_side_effects`` (after the fingerprint); the caller scrobbles.
+        """
         artist = match.get("artist", "").strip()
         if vg._is_compilation(match):  # On a mix each track has its own artist, as Shazam would report it.
             artist = vg._extract_track_entries(match.get("tracks"))[entry["i"]].get("artist") or artist
@@ -379,44 +414,203 @@ class VinylEngine:
         album_display = match.get("title", "").strip() or track_title
         cover_url = match.get("cover_image", "")
         if not artist or not track_title:
-            return {"ok": False, "error": "Release has no artist/title."}
+            return None
 
-        now = time.time()
         track_key = vg.make_track_key(artist, track_title)
         self.session.confirm_manual(track_key, artist, match.get("id"))  # A click confirms and sets the lock.
         self.off_collection.on_collection_track(is_new=True)
-        self.wake_event.set()  # Wakes the loop if it is idle after learning a previous track.
         self._set_learn_target(match, entry, artist, track_title, album_display, cover_url, track_key)
-        self.log(
-            f"[Manual] Selected '{self._server_line(artist, track_title)}' from '{album_display}' \u2022 {entry['side']}."
-        )
+        what = "[Manual] Selected" if source == "manual" else "[Follow] Now playing"
+        self.log(f"{what} '{self._server_line(artist, track_title)}' from '{album_display}' \u2022 {entry['side']}.")
         release_id = match.get("id")
         spin = self._set_spin(
-            artist, track_title, album_display, cover_url, now, match, source="manual", side=entry["side"]
+            artist, track_title, album_display, cover_url, started_at, match, source=source, side=entry["side"]
         )
         # The clicked row, not a title lookup: a tracklist can hold the same title twice.
         spin["entry"] = {"side": entry["side"], "track_index": entry["i"]}
         self._emit_now(spin)
         self._queue_rpc_update(self._presence)
-        fp_copy = vg.fresh_manual_fingerprint(self.latest_fingerprint, self.latest_fingerprint_ts, now)
-        threading.Thread(
-            target=self._manual_side_effects,
-            args=(
-                fp_copy,
-                artist,
-                track_title,
-                album_display,
-                cover_url,
-                release_id,
-                track_key,
-                now,
-                entry["i"],
-                match.get("artist", ""),
-                scrobble_release_id(match, vg.MEDIA_FORMAT),
-            ),
-            daemon=True,
-        ).start()
-        return {"ok": True}
+        return (
+            artist,
+            track_title,
+            album_display,
+            cover_url,
+            release_id,
+            track_key,
+            started_at,
+            entry["i"],
+            match.get("artist", ""),
+            scrobble_release_id(match, vg.MEDIA_FORMAT),
+        )
+
+    # ---- following a locked album by the clock ---------------------------------------------------
+    def _load_lengths(self, match: dict) -> None:
+        """Fetch the track lengths of a newly locked album in the background, then start following."""
+        if match.get("track_lengths") or not vg.DISCOGS_TOKEN:
+            return
+
+        def _run() -> None:
+            if not vg.load_track_lengths(match):
+                self.log("[Follow] Could not get the track lengths from Discogs. Double-click each track as it starts.")
+                return
+            clicked = self._clicked
+            if self._follow is None and clicked and clicked[0] == match.get("id") == self.session.lock_release_id:
+                self._start_follow(match, clicked[1], clicked[2])
+            elif not any(self._lengths(match)):
+                self.log("[Follow] Discogs has no track lengths for this album. Double-click each track as it starts.")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    @staticmethod
+    def _lengths(match: dict) -> list[int]:
+        return [parse_length(t.get("duration")) for t in vg._extract_track_entries(match.get("tracks"))]
+
+    def _start_follow(self, match: dict, index: int, started_at: float) -> None:
+        """Track ``index`` of the locked album started at ``started_at``. Without its length nothing changes."""
+        lengths = self._lengths(match)
+        tl = build_tracklist(match)
+        self._follow = self._follow_pending = None
+        self._follow_vote = -1
+        self._seek = False
+        if tl and len(tl["tracks"]) == len(lengths) and time.time() - started_at < lengths[index]:
+            clock = AlbumClock(lengths, [t["side"] for t in tl["tracks"]], index, started_at)
+            clock.scrobbled = True  # The click or detection that got us here already scrobbles this track.
+            self._follow_match, self._follow = match, clock
+            self.wake_event.set()
+        self._publish_follow()
+
+    def _stop_follow(self) -> None:
+        self._follow = self._follow_pending = self._clicked = None
+        self._seek = False
+        self._publish_follow()
+
+    def follow_state(self) -> dict:
+        """What the tracklist chip shows. ``remaining`` counts down on the page."""
+        clock = self._follow
+        if clock is None:
+            return {"state": "off"}
+        return {
+            "state": "paused" if clock.paused_at is not None else "following",
+            "remaining": round(clock.remaining(time.time())),
+            "last": clock.next_index() is None,
+        }
+
+    def _publish_follow(self) -> None:
+        self.emit("follow", self.follow_state())
+
+    def _follow_hear(self, clock: AlbumClock, loud: bool, sec: float, now: float) -> None:
+        """Feed the clock and act on what happened. Runs in the listen loop, several times a second."""
+        for event in clock.hear(loud, sec, now):
+            if self._follow is not clock:
+                return  # The user clicked, unlocked, or stopped meanwhile.
+            if event == "track":
+                self._follow_enter(clock)
+            elif event == "ended":
+                side = clock.sides[clock.index]
+                self._follow = self._follow_pending = None
+                self._seek = True  # Shazam may still recognize the next side by itself.
+                last = clock.index == len(clock.lengths) - 1
+                self.log(
+                    "[Follow] End of the album." if last
+                    else f"[Follow] End of {side}. To go on, double-click the next track as it starts."
+                )
+                self.emit("follow", {"state": "ended", "side": side, "last": last})
+                return
+            else:
+                self.log("[Follow] Silence: the clock is paused." if event == "paused" else "[Follow] Sound is back.")
+            self._publish_follow()
+        if clock.scrobble_due() and self._follow_pending:
+            args, self._follow_pending = self._follow_pending, None
+            threading.Thread(target=self._manual_side_effects, args=(None, *args), daemon=True).start()
+
+    def _follow_enter(self, clock: AlbumClock) -> None:
+        self._follow_vote = -1
+        entry = build_tracklist(self._follow_match)["tracks"][clock.index]
+        self._follow_pending = self._confirm_entry(self._follow_match, entry, "follow", clock.started_at)
+
+    def _follow_check(self, clock: AlbumClock, detected: dict | None, now: float) -> None:
+        """Shazam named a track while following. Two checks in a row that name another track move the clock."""
+        if self._follow is not clock:
+            return
+        match = detected and vg.match_collection(
+            detected["artist"], detected["album"], detected["title"], self.collection,
+            prefer_release_id=self.session.lock_release_id, prefer_format=vg.MEDIA_FORMAT,
+        )
+        if not match or match.get("id") != self._follow_match.get("id"):
+            return  # Unknown, or a sample of another record: no evidence against the clock.
+        tracks = build_tracklist(self._follow_match)["tracks"]
+        idx = find_locked_track(tracks, match.get("matched_track", ""))
+        same = idx == clock.index or idx >= 0 and vg.normalize(tracks[idx]["title"]) == vg.normalize(tracks[clock.index]["title"])
+        overlap = (idx == clock.index + 1 and clock.remaining(now) < FOLLOW_TOLERANCE_SEC) or (
+            idx == clock.index - 1 and clock.elapsed(now) < FOLLOW_TOLERANCE_SEC
+        )
+        if idx < 0 or same or overlap:
+            self._follow_vote = -1
+        elif self._follow_vote != idx:
+            self._follow_vote = idx
+            self.log(f"[Follow] Heard '{tracks[idx]['title']}' instead of '{tracks[clock.index]['title']}'. Checking once more.")
+        elif self._lengths(self._follow_match)[idx]:
+            clock.move_to(idx, now - FOLLOW_CHECK_SEC - vg.RECORD_SECONDS)  # It was already playing at the last check.
+            self._follow_enter(clock)
+            self._publish_follow()
+
+    async def _follow_album(self, rpc, shazam, dev_idx: int | None) -> None:
+        """Listen without gaps while an album is followed. Returns when following ends."""
+        blocks: collections.deque = collections.deque()
+        recent: collections.deque = collections.deque()  # The last RECORD_SECONDS of audio, for the Shazam checks.
+        recent_len = 0
+        last_block = last_check = time.time()
+        check: asyncio.Task | None = None
+        checked: AlbumClock | None = None
+        self.log("[Follow] Following the album by its track lengths. Double-click a track to correct it.")
+        try:
+            with vg.open_capture(dev_idx, blocks.append, self.on_level):
+                while not self.stop_event.is_set() and self._follow is not None:
+                    await asyncio.sleep(0.25)
+                    now = time.time()
+                    clock = self._follow
+                    got = [blocks.popleft() for _ in range(len(blocks))]
+                    if got and clock is not None:
+                        last_block = now
+                        audio = np.concatenate(got)
+                        self._follow_hear(clock, vg.is_loud(audio), audio.size / 44100, now)
+                        recent.append(audio)
+                        recent_len += audio.size
+                        while recent_len - recent[0].size >= vg.RECORD_SECONDS * 44100:
+                            recent_len -= recent.popleft().size
+                    elif now - last_block > CAPTURE_STALL_SEC:
+                        self.log("[Audio] The audio input stopped sending sound. Following is off.")
+                        self._stop_follow()
+                    if await self._flush_queued_rpc(rpc):
+                        self._presence_active = True
+
+                    if check is not None and check.done():
+                        self._follow_check(checked, check.result(), now)
+                        check = None
+                    due = self._sample_forced or now - last_check >= FOLLOW_CHECK_SEC
+                    if check is None and due and recent_len >= vg.RECORD_SECONDS * 44100:
+                        self._sample_forced = False
+                        last_check = now
+                        snippet = np.concatenate(recent)
+                        if vg.is_loud(snippet):
+                            checked = clock
+                            wav_path = vg.write_snippet(vg.normalize_for_recognition(snippet))
+                            check = asyncio.create_task(vg.identify_track(shazam, wav_path, lambda *_: None))
+        finally:
+            if check is not None:
+                check.cancel()
+
+    def _follow_detected(self, match: dict, index: int, now: float) -> None:
+        """A locked track was recognized without a click. Follow from here if its start time is known."""
+        heard_from = now - vg.RECORD_SECONDS
+        previous = self._last_hit_ts
+        first = index == 0 or self.tracklist["tracks"][index - 1]["side"] != self.tracklist["tracks"][index]["side"]
+        if first and self._sound_since is not None:
+            self._start_follow(match, index, self._sound_since)
+        elif previous and heard_from - previous <= FOLLOW_TOLERANCE_SEC:
+            self._start_follow(match, index, (previous + heard_from) / 2)  # It changed between two samples.
+        if self._follow is None and any(self._lengths(match)):
+            self._seek = True
 
     # ---- records that are not in the Discogs collection ------------------------------------------
     def _collection_unavailable(self) -> bool:
@@ -832,8 +1026,10 @@ class VinylEngine:
         tl = build_tracklist(match)
         if not tl:
             return {"ok": False, "error": "That release has no tracklist to lock to."}
+        self._stop_follow()  # Whatever was followed before.
         self._set_tracklist(match)
         self.session.set_hard_lock(match.get("id"))
+        self._load_lengths(match)
         self.off_collection.on_collection_track(is_new=True)
         self._presence = self._spin = None  # The previous record's activity no longer applies.
         medium = media_format.for_release(match.get("format_str", ""), vg.MEDIA_FORMAT)
@@ -856,6 +1052,7 @@ class VinylEngine:
                 "release_id": match.get("id"),
                 "title": match.get("title", ""),
                 "artist": match.get("artist", ""),
+                "art_url": match.get("cover_image", ""),
                 "waiting": waiting,
             },
         )
@@ -879,6 +1076,7 @@ class VinylEngine:
             "release_id": match.get("id"),
             "artist": match.get("artist", ""),
             "title": match.get("title", ""),
+            "art_url": match.get("cover_image", ""),
             "waiting": self.session.last_track_key == "",
         }
 
@@ -886,6 +1084,7 @@ class VinylEngine:
         if not self.session.hard_lock:
             return {"ok": False, "error": "Not locked to a release."}
         self.session.release_hard_lock()
+        self._stop_follow()
         self._learn = None  # Unlocked: nothing is learned any more.
         self.wake_event.set()  # Wakes an idle loop so it resumes automatic detection right away.
         self.emit("unlocked", {})
@@ -927,6 +1126,7 @@ class VinylEngine:
     def stop_listening(self) -> dict:
         if not self.is_listening():
             return {"ok": False, "error": "Not listening."}
+        self._stop_follow()  # The disc may be moved while nobody listens.
         self.stop_event.set()
         self.wake_event.set()
         self._set_status("stopping")
@@ -955,6 +1155,11 @@ class VinylEngine:
         self._presence_active = False
         self.session.drop_pending()  # The confirmed track survives Stop/Start: no duplicate scrobble.
         self._sample_forced = False
+        # Stopped in the middle of a followed album: nobody knows where the disc is now.
+        self._seek = bool(
+            self.session.hard_lock and self.session.last_track_key and self._follow is None
+            and self.active_match and any(self._lengths(self.active_match))
+        )
 
         try:
             try:
@@ -973,11 +1178,17 @@ class VinylEngine:
                     self._presence_active = True
                     last_detected_ts = time.time()
 
+                if self._follow is not None:
+                    await self._follow_album(rpc, shazam, dev_idx)
+                    last_detected_ts = time.time()
+                    self._quiet_since = self._sound_since = None
+                    continue
+
                 # Learning is finished for the locked track: stop recording and wait for a wake-up
                 # (double-click, Sample Now, Unlock, or Stop). Discord and scrobbling are not affected.
                 learned_now = self._learn["learned"] if self._learn else 0
                 track_known = self.session.last_track_key != ""
-                if should_idle(
+                if not self._seek and should_idle(
                     self.session.hard_lock, track_known, learned_now, LEARN_SAMPLES_PER_TRACK, self._sample_forced
                 ):
                     self.log(
@@ -995,8 +1206,8 @@ class VinylEngine:
                 forced = self._sample_forced
                 self._sample_forced = False
                 track_confirmed = self.session.last_track_key != ""
-                recognize = should_recognize(self.session.hard_lock, track_confirmed, forced)
-                self.log(gate_message(self.session.hard_lock, track_confirmed, recognize, forced))
+                recognize = should_recognize(self.session.hard_lock, track_confirmed, forced) or self._seek
+                self.log(gate_message(self.session.hard_lock, track_confirmed, recognize, forced, self._seek))
                 if not recognize:
                     learned = self._learn["learned"] if self._learn else 0
                     self.log(learn_progress_message(learned))
@@ -1017,6 +1228,8 @@ class VinylEngine:
                     break
 
                 if wav_path:
+                    if self._quiet_since is not None:
+                        self._sound_since = time.time() - vg.RECORD_SECONDS
                     self._quiet_since = None
                 elif self._quiet_since is None:
                     self._quiet_since = time.time()
@@ -1068,6 +1281,8 @@ class VinylEngine:
                     )
                     # No collection match at all, heard by Shazam: ask before scrobbling it.
                     off = None
+                    if decision.reason == "unchanged":
+                        self._last_hit_ts = now
                     if decision.confirmed:
                         self.off_collection.on_collection_track(decision.is_new)
                         if decision.is_new:
@@ -1156,6 +1371,8 @@ class VinylEngine:
                                     art_url,
                                     track_key,
                                 )
+                                self._follow_detected(match, entry_idx, now)
+                        self._last_hit_ts = now
 
                         # decision.is_new is the CONFIRMING sample: the only one LocalFP may learn from.
                         if fingerprint and detected.get("source") != "local_fp":
@@ -1229,6 +1446,7 @@ class VinylEngine:
                     await rpc.close()
                 except Exception:
                     pass
+            self._stop_follow()
             self._presence_active = False
             self._level_db = FLAT_DB  # Meter goes flat when idle.
             self.discord_state = "idle"

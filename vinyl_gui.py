@@ -701,10 +701,11 @@ def _is_compilation(release: dict) -> bool:
 
 
 def _credit(item: dict) -> dict[str, str]:
-    """{"artist": ...} when Discogs credits this track to its own artists, else {}."""
+    """{"artist": ..., "duration": ...}: the track's own artists and its length, when Discogs has them."""
     names = [re.sub(r"\s*\(\d+\)$", "", a.get("name", "")) for a in item.get("artists") or []]
     text = ", ".join(n for n in names if n)
-    return {"artist": text} if text else {}
+    length = (item.get("duration") or "").strip()
+    return {**({"artist": text} if text else {}), **({"duration": length} if length else {})}
 
 
 def format_text(formats: list[dict]) -> str:
@@ -781,8 +782,9 @@ def _extract_track_entries(tracks_field: list, matchable_only: bool = False) -> 
         if matchable_only and not norm:
             continue
         entry = {"title": title, "norm": norm, "position": position}
-        if isinstance(t, dict) and t.get("artist"):
-            entry["artist"] = t["artist"]
+        for key in ("artist", "duration"):
+            if isinstance(t, dict) and t.get(key):
+                entry[key] = t[key]
         entries.append(entry)
     return entries
 
@@ -869,8 +871,9 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
             }
             if prev_current:
                 release_entry["tracks_schema"] = TRACKS_SCHEMA_VERSION
-                if prev.get("track_artists"):
-                    release_entry["track_artists"] = True
+                for flag in ("track_artists", "track_lengths"):
+                    if prev.get(flag):
+                        release_entry[flag] = True
             releases.append(release_entry)
 
         pagination = payload.get("pagination", {})
@@ -896,7 +899,7 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
             else:
                 rel["tracks"] = fetched
                 rel["tracks_schema"] = TRACKS_SCHEMA_VERSION
-                rel["track_artists"] = True
+                rel["track_artists"] = rel["track_lengths"] = True
             if progress_fn:
                 progress_fn(
                     idx,
@@ -925,6 +928,49 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
         log_fn(f"[Discogs] {failed_fetches} tracklist fetches failed; they will be retried on the next sync.")
     log_fn(f"[Discogs] Cached {len(releases)} releases with tracklists.")
     return releases
+
+
+def load_track_lengths(release: dict) -> bool:
+    """Add the Discogs track lengths to a cached release, once. Returns False when they could not be fetched.
+
+    Lengths came later than the cache, so they are fetched when an album is first locked, not for all of them.
+    """
+    if release.get("track_lengths"):
+        return True
+    if not DISCOGS_TOKEN:
+        return False
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}", "User-Agent": USER_AGENT}
+    fetched = fetch_release_tracks(release["id"], headers)
+    if fetched is None:
+        return False
+    lengths = {(t["position"], t["norm"]): t["duration"] for t in fetched if t.get("duration")}
+    tracks = _extract_track_entries(release.get("tracks"))
+    for t in tracks:
+        length = lengths.get((t["position"], t["norm"]))
+        if length:
+            t["duration"] = length
+    release["tracks"] = tracks
+    release["track_lengths"] = True
+    _update_cached_release(release)
+    return True
+
+
+def _update_cached_release(release: dict) -> None:
+    """Write one release back to the collection cache, keeping the file's date (it decides the daily sync)."""
+    try:
+        stat = CACHE_FILE.stat()
+        with CACHE_FILE.open("r", encoding="utf-8") as f:
+            cached = json.load(f)
+        for item in cached:
+            if item.get("id") == release["id"]:
+                item["tracks"], item["track_lengths"] = release["tracks"], True
+        tmp_cache = CACHE_FILE.with_suffix(".json.lengths.tmp")
+        with tmp_cache.open("w", encoding="utf-8") as f:
+            json.dump(cached, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_cache, CACHE_FILE)
+        os.utime(CACHE_FILE, (stat.st_atime, stat.st_mtime))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass  # Only a cache: the lengths are fetched again next time.
 
 
 MIN_LOOSE_TRACK_MATCH_CHARS = 3
@@ -1464,6 +1510,32 @@ def submit_listenbrainz(
     return False
 
 
+def is_loud(samples: np.ndarray) -> bool:
+    return compute_audio_metrics(samples)[0] >= SILENCE_RMS_THRESHOLD
+
+
+def open_capture(device_index: int | None, on_block, level_fn=None, sample_rate: int = 44100):
+    """A continuous mono input stream (a context manager). ``on_block`` gets each ~50 ms block."""
+
+    def _callback(indata, _frames, _time, _status) -> None:
+        on_block(indata[:, 0].copy())
+        if level_fn is not None:
+            level_fn(compute_audio_metrics(indata)[1])
+
+    return sd.InputStream(
+        samplerate=sample_rate, channels=1, dtype="float32", device=device_index,
+        blocksize=int(sample_rate * 0.05), callback=_callback,
+    )
+
+
+def write_snippet(samples: np.ndarray, sample_rate: int = 44100) -> str:
+    """Write already normalized audio to a temporary 16-bit WAV for Shazam. The caller deletes it."""
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+    write_wav(tmp.name, sample_rate, (samples * 32767.0).astype(np.int16))
+    tmp.close()
+    return tmp.name
+
+
 def record_audio_snippet(
     device_index: int | None,
     seconds: int = 12,
@@ -1519,13 +1591,9 @@ def record_audio_snippet(
 
     normalized = normalize_for_recognition(recording, target_peak=0.85)
     fingerprint = extract_spectral_fingerprint(normalized, sample_rate=sample_rate)
-    pcm16 = (normalized * 32767.0).astype(np.int16)
-
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-    write_wav(tmp.name, sample_rate, pcm16)
-    tmp.close()
+    wav_path = write_snippet(normalized, sample_rate)
     log_fn(f"[Audio] Captured {seconds}s snippet (RMS {rms_db:.1f} dB, peak {peak_db:.1f} dB).")
-    return tmp.name, fingerprint, rms_db, peak_db
+    return wav_path, fingerprint, rms_db, peak_db
 
 
 async def identify_track(shazam: Shazam, wav_path: str, log_fn=print) -> dict | None:

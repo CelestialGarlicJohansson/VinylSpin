@@ -107,6 +107,7 @@ class VinylApi:
             "services": eng.services(),
             "tracklist": eng.tracklist,
             "locked": eng.locked_release(),
+            "follow": eng.follow_state(),
             "now": now,
             "off_collection": eng.off_collection_prompt(),
             "sync": sync,

@@ -212,7 +212,10 @@
       row.appendChild(el('td', 'col-num tnum', t.pos + '.'));
       var cell = el('td');
       var wrap = el('div', 'title-wrap');
-      wrap.appendChild(el('span', 't', t.title));
+      var name = el('span', 't', t.title);
+      if (t.artist) { name.appendChild(el('span', 'by', ' \u2014 ' + t.artist)); }   // Mixes: every track has its own artist.
+      name.title = name.textContent;
+      wrap.appendChild(name);
       wrap.appendChild(el('span', 'leader'));
       cell.appendChild(wrap);
       row.appendChild(cell);
@@ -268,6 +271,28 @@
       n.classList.add('is-flash');
     });
   }
+  /* ---------- Following a locked album by its track lengths ---------- */
+  function applyFollow(f) {
+    state.follow = f && f.state !== 'off' ? f : null;
+    if (state.follow) { state.follow.at = Date.now(); }
+    updateSideUI();
+  }
+  function followText() {
+    var f = state.follow;
+    if (!f || (!listening() && f.state !== 'ended')) { return ''; }
+    if (f.state === 'ended' && f.last) { return 'End of the album'; }
+    if (f.state === 'ended') { return 'End of ' + f.side + ' \u00B7 double-click the next track as it starts'; }
+    var left = Math.max(0, Math.round(f.remaining - (f.state === 'paused' ? 0 : (Date.now() - f.at) / 1000)));
+    var time = Math.floor(left / 60) + ':' + ('0' + left % 60).slice(-2);
+    if (f.state === 'paused') { return 'Paused \u00B7 ' + time + ' left'; }
+    return 'Following \u00B7 ' + (f.last ? 'last track, ' + time + ' left' : 'next track in ' + time);
+  }
+  function tickFollow() {
+    var text = state.peek ? '' : followText();
+    $('sideChip').setAttribute('aria-live', text ? 'off' : 'polite');   // Do not read a countdown aloud.
+    if (text) { $('sideChip').textContent = text; }
+  }
+
   function updateSideUI() {
     var now = activeSide();
     var known = now && state.cur >= 0;   // before that, the first side is only a guess
@@ -282,6 +307,7 @@
       : state.peek ? 'Viewing ' + state.side + ' \u00B7 now on ' + now
       : 'Now on ' + now + ' \u00B7 auto-follow';
     chip.classList.toggle('is-peek', state.peek);
+    tickFollow();
     var back = $('btnFollow');
     back.hidden = !state.peek;
     back.textContent = 'Back to ' + now;
@@ -349,11 +375,11 @@
       $('nowHead').textContent = 'Now Spinning';
       $('nowTitle').textContent = waiting ? 'Waiting for a track' : 'Nothing detected yet';
       $('nowAlbum').textContent = waiting ? state.locked.artist + ' \u2014 ' + state.locked.title : '';
-      $('nowSub').textContent = waiting ? 'Locked to this release. Double-click a track, or wait for one to be heard.' : '';
+      $('nowSub').textContent = waiting ? 'Locked to this release. Double-click a track as it starts, or wait for one to be heard.' : '';
       $('discogsLink').hidden = true;
       $('metaFormat').textContent = '\u2014';
       $('metaMatch').textContent = 'Source: \u2014';
-      setArt('');
+      setArt(waiting ? state.locked.art_url : '');
       document.title = 'VinylSpin';
       updateSideUI();
       return;
@@ -367,7 +393,7 @@
     link.dataset.url = n.discogs_url || '';
     $('discogsText').textContent = (n.closest_match ? 'Closest match on Discogs (#' : 'View release on Discogs (#') + n.release_id + ')';
     $('metaFormat').textContent = n.format || '\u2014';
-    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', local_fp: 'Local fingerprint', manual: 'Manual match' }[n.source] || n.source || '\u2014');
+    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', local_fp: 'Local fingerprint', manual: 'Manual match', follow: 'Following the album' }[n.source] || n.source || '\u2014');
     setArt(n.art_url);   // skins never touch the art
     document.title = (listening() ? '\u25CF ' : '') + n.track + ' \u2014 VinylSpin';
     updateSideUI();
@@ -512,6 +538,7 @@
           renderTracks();
         }
         break;
+      case 'follow': applyFollow(d); break;
       case 'sync': applySync(d); break;
       case 'locked': state.locked = d; renderLock(); break;
       // A confirmed track (now event) replaces the waiting text via updateNow().
@@ -946,6 +973,7 @@
     on('settingsForm', 'submit', saveSettings);
     on('settingsDlg', 'click', function (e) { if (e.target === e.currentTarget) { closeSettings(); } });
 
+    setInterval(tickFollow, 1000);
     window.addEventListener('resize', resizeCanvases);
     if (typeof ResizeObserver === 'function') { new ResizeObserver(resizeCanvases).observe($('wave')); }
   }
@@ -958,6 +986,7 @@
     state.scrobbled = {};
     state.locked = s.locked || null;
     renderLock();
+    applyFollow(s.follow);
     state.tl = s.tracklist || null;
     state.now = s.now || null;
     state.cur = state.now && state.now.track_index >= 0 ? state.now.track_index : -1;
