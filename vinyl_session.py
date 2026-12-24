@@ -163,6 +163,13 @@ class SessionState:
             self.hard_lock = True
             self._commit(track_key, artist, release_id, "manual")
 
+    def switch_release(self, release_id: int | str | None) -> None:
+        """The playing track belongs to another copy of the album (or none). No effect under a picker lock."""
+        with self._lock:
+            if not self.hard_lock:
+                self.lock_release_id = release_id
+                self.lock_source = self.lock_source if release_id is not None else ""
+
     def release_hard_lock(self) -> None:
         """Unlock: back to full auto-detection. The spin state is kept until the next detection."""
         with self._lock:

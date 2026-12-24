@@ -24,6 +24,8 @@ from pypresence import ActivityType, AioPresence, StatusDisplayType
 from scipy.io.wavfile import write as write_wav
 from shazamio import Shazam
 
+import media_format
+
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 SILENCE_RMS_THRESHOLD = 0.0025  # ~ -52.0 dBFS; preserves quiet line-in passages while skipping dead air
@@ -80,6 +82,7 @@ LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "15"))
 RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
 INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
 SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
+MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))  # What is playing: vinyl | cd | cassette
 LISTENBRAINZ_TIMEOUT_SEC = 20  # Submits timed out at 10 s during live spins.
 LISTENBRAINZ_MAX_ATTEMPTS = 2  # One retry for timeouts, connection errors, and 5xx only.
 LISTENBRAINZ_RETRY_BACKOFF_SEC = 2
@@ -87,11 +90,13 @@ LISTENBRAINZ_RETRY_BACKOFF_SEC = 2
 USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"  # MusicBrainz asks for a contact URL.
 
 _FP_LOCK = threading.Lock()
+_MISSING_LOCK = threading.Lock()  # The listen loop adds entries while the page may be removing some.
 
 def reload_config() -> None:
     global DISCOGS_USERNAME, DISCOGS_TOKEN, DISCORD_APP_ID, LISTENBRAINZ_TOKEN
     global LASTFM_API_KEY, LASTFM_API_SECRET, LASTFM_SESSION_KEY
     global LISTEN_INTERVAL_SEC, RECORD_SECONDS, INACTIVITY_TIMEOUT_SEC, SCROBBLE_COOLDOWN_SEC, USER_AGENT
+    global MEDIA_FORMAT
 
     load_dotenv(ENV_PATH, override=True)
     DISCOGS_USERNAME = os.getenv("DISCOGS_USERNAME", "").strip()
@@ -107,6 +112,7 @@ def reload_config() -> None:
     RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
     INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
     SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
+    MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))
     USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"
 
 
@@ -117,8 +123,13 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def key_part(text: str) -> str:
+    """``normalize``, falling back to the raw text when nothing survives it (names without Latin letters)."""
+    return normalize(text) or text.strip().casefold()
+
+
 def split_artist_tokens(artist: str) -> set[str]:
-    parts = re.split(r"\s*(?:,|&|\band\b|\bwith\b|\bfeat\.?\b|\bft\.?\b|/)\s*", artist, flags=re.IGNORECASE)
+    parts = re.split(r"\s*(?:,|&|\+|\band\b|\bwith\b|\bfeat\.?\b|\bft\.?\b|/)\s*", artist, flags=re.IGNORECASE)
     return {normalize(p) for p in parts if normalize(p)}
 
 
@@ -132,6 +143,19 @@ def artists_match(detected_artist: str, discogs_artist: str) -> bool:
     det_tokens = split_artist_tokens(detected_artist)
     disc_tokens = split_artist_tokens(discogs_artist)
     return bool(det_tokens & disc_tokens)
+
+
+def is_short_name(a: str, b: str) -> bool:
+    """True for one name written two ways: "Tech Itch" and "Technical Itch". Only safe next to an exact title."""
+    def same(x: str, y: str) -> bool:
+        xs, ys = x.split(), y.split()
+        return (
+            len(xs) == len(ys)
+            and bool(set(xs) & set(ys))
+            and all(p == q or (min(len(p), len(q)) >= 3 and (p.startswith(q) or q.startswith(p))) for p, q in zip(xs, ys))
+        )
+
+    return any(same(x, y) for x in split_artist_tokens(a) for y in split_artist_tokens(b))
 
 
 def make_track_key(artist: str, track: str) -> str:
@@ -601,20 +625,28 @@ def normalize_for_recognition(samples: np.ndarray, target_peak: float = 0.85) ->
 
 
 _DISC_POSITION_RE = re.compile(r"^(?:CD|DISC)[\s\-]*(\d*)")
+_CD_TRACK_POSITION_RE = re.compile(r"^CD-[A-Z0-9]+$")  # CD-1, CD-IV: a track number, not a disc number.
+_DVD_POSITION_RE = re.compile(r"^DVD")
+_DISC_DASH_RE = re.compile(r"^(\d+)-\d")  # 1-1, 2-03
+_DISC_DOT_RE = re.compile(r"^(\d+)\.\d")  # 1.1: a disc only on multi-CD sets, otherwise a sub-track.
 _SIDE_POSITION_RE = re.compile(r"^([A-Z]{1,3})(?=\d|$|[\s.\-/])")
-_VINYL_DISC_COUNT_RE = re.compile(r"(\d+)\s*[\u00d7X]\s*(?:VINYL|LP)")
+_VINYL_DISC_COUNT_RE = re.compile(r"(\d+)\s*[\u00d7X]\s*(?:VINYL|LP|CASSETTE)")
 
 
 def _parse_explicit_side(pos_raw: str) -> str | None:
     """Return the side/disc label encoded in a Discogs position code, or None if it has none.
 
     CD/DISC is checked BEFORE the side-letter regex:
-      `CD1-1`/`DISC 2` -> Disc N, `A1`/`A`/`A1a`/`A1.1` -> Side A, `AA1` -> Side AA.
+      `CD1-1`/`DISC 2` -> Disc N, `CD-1` -> CD, `DVD-1` -> DVD, `A1`/`A`/`A1a`/`A1.1` -> Side A, `AA1` -> Side AA.
     Blank, digits-only (`3`) and unrecognised codes return None.
     """
     pos = (pos_raw or "").strip().upper()
     if not pos:
         return None
+    if _CD_TRACK_POSITION_RE.match(pos):
+        return "CD"
+    if _DVD_POSITION_RE.match(pos):
+        return "DVD"
     disc_m = _DISC_POSITION_RE.match(pos)
     if disc_m:
         return f"Disc {int(disc_m.group(1))}" if disc_m.group(1) else "Disc"
@@ -631,14 +663,24 @@ def _infer_side_label(pos_raw: str, index_zero_based: int, total_tracks: int, fo
     1. Explicit position code (see `_parse_explicit_side`) always wins.
     2. Blank / digits-only position inherits `previous_side` when the caller has one
        (callers should only pass a side that came from an explicit position).
-    3. Otherwise balanced fallback: 2 sides per vinyl disc, disc count from the `N\u00d7` prefix in
+    3. A release that is only on CD has no sides: `1-1` (and `1.1` on a multi-CD set) -> Disc N, else CD.
+    4. Otherwise balanced fallback: 2 sides per record or cassette, disc count from the `N\u00d7` prefix in
        `format_str` (none = 1). A single LP is never split into more than 2 sides.
     """
     explicit = _parse_explicit_side(pos_raw)
     if explicit:
         return explicit
+    counts = media_format.disc_counts(format_str)
+    cd_only = set(counts) == {"cd"}
+    if cd_only:
+        pos = (pos_raw or "").strip()
+        disc_m = _DISC_DASH_RE.match(pos) or (_DISC_DOT_RE.match(pos) if counts["cd"] > 1 else None)
+        if disc_m:
+            return f"Disc {int(disc_m.group(1))}"
     if previous_side:
         return previous_side
+    if cd_only:
+        return "CD"
 
     disc_count = 1
     lp_match = _VINYL_DISC_COUNT_RE.search((format_str or "").upper())
@@ -650,6 +692,30 @@ def _infer_side_label(pos_raw: str, index_zero_based: int, total_tracks: int, fo
     idx = min(max(0, index_zero_based), total - 1)
     side_idx = min(sides_count - 1, (idx * sides_count) // total)
     return f"Side {chr(ord('A') + side_idx)}"
+
+
+def _is_compilation(release: dict) -> bool:
+    """DJ mixes and compilations: tracks are by other artists than the one the release is filed under."""
+    tags = {t.strip().lower() for t in re.split(r"[,\u2022]", release.get("format_str") or "")}
+    return bool(tags & {"compilation", "mixed"}) or normalize(release.get("artist") or "") == "various"
+
+
+def _credit(item: dict) -> dict[str, str]:
+    """{"artist": ...} when Discogs credits this track to its own artists, else {}."""
+    names = [re.sub(r"\s*\(\d+\)$", "", a.get("name", "")) for a in item.get("artists") or []]
+    text = ", ".join(n for n in names if n)
+    return {"artist": text} if text else {}
+
+
+def format_text(formats: list[dict]) -> str:
+    """Discogs ``formats`` as cached text, e.g. ``2\u00d7Vinyl, LP, Album \u2022 CD``."""
+    parts_list = []
+    for fmt in formats or []:
+        qty = fmt.get("qty", "1")
+        prefix = f"{qty}\u00d7" if str(qty) != "1" else ""
+        parts = [f"{prefix}{fmt.get('name', '')}"] + (fmt.get("descriptions") or [])
+        parts_list.append(", ".join(p for p in parts if p))
+    return " \u2022 ".join(parts_list)
 
 
 def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[dict[str, str]] | None:
@@ -681,7 +747,7 @@ def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[dict[
             sub_tracks = item.get("sub_tracks") or []
 
             if raw_title and not (item_type == "index" and sub_tracks):
-                tracks.append({"title": raw_title, "norm": normalize(raw_title), "position": raw_pos})
+                tracks.append({"title": raw_title, "norm": normalize(raw_title), "position": raw_pos, **_credit(item)})
 
             for sub_idx, sub in enumerate(sub_tracks, start=1):
                 if (sub.get("type_") or "track").strip().lower() == "heading":
@@ -690,7 +756,7 @@ def fetch_release_tracks(release_id: int, headers: dict[str, str]) -> list[dict[
                 if not sub_raw:
                     continue
                 sub_pos = (sub.get("position") or (f"{raw_pos}.{sub_idx}" if raw_pos else "")).strip()
-                tracks.append({"title": sub_raw, "norm": normalize(sub_raw), "position": sub_pos})
+                tracks.append({"title": sub_raw, "norm": normalize(sub_raw), "position": sub_pos, **_credit(sub)})
         return tracks
     except Exception:
         return None
@@ -714,12 +780,17 @@ def _extract_track_entries(tracks_field: list, matchable_only: bool = False) -> 
             continue
         if matchable_only and not norm:
             continue
-        entries.append({"title": title, "norm": norm, "position": position})
+        entry = {"title": title, "norm": norm, "position": position}
+        if isinstance(t, dict) and t.get("artist"):
+            entry["artist"] = t["artist"]
+        entries.append(entry)
     return entries
 
 
 def _has_current_tracks(release: dict) -> bool:
-    return release.get("tracks_schema") == TRACKS_SCHEMA_VERSION and isinstance(release.get("tracks"), list)
+    if release.get("tracks_schema") != TRACKS_SCHEMA_VERSION or not isinstance(release.get("tracks"), list):
+        return False
+    return bool(release.get("track_artists")) or not _is_compilation(release)  # Only these need track artists.
 
 
 def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None) -> list[dict]:
@@ -777,15 +848,6 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 re.sub(r"\s*\(\d+\)$", "", a.get("name", ""))
                 for a in info.get("artists", [])
             )
-            formats_list = []
-            for fmt in info.get("formats", []):
-                qty = fmt.get("qty", "1")
-                name = fmt.get("name", "")
-                descs = fmt.get("descriptions", [])
-                prefix = f"{qty}\u00d7" if str(qty) != "1" else ""
-                parts = [f"{prefix}{name}"] + descs
-                formats_list.append(", ".join(p for p in parts if p))
-
             prev = existing_by_id.get(rel_id, {})
             prev_current = _has_current_tracks(prev)
             # Current-schema tracklists are reused as-is; stale ones are kept only as a fallback
@@ -800,13 +862,15 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
                 "norm_title": normalize(info.get("title", "")),
                 "norm_artist": normalize(artists),
                 "year": info.get("year"),
-                "format_str": " \u2022 ".join(formats_list) or "Vinyl",
+                "format_str": format_text(info.get("formats", [])) or "Vinyl",
                 "cover_image": info.get("cover_image", ""),
                 "tracks": tracks,
                 "_stale_tracks": stale_fallback,
             }
             if prev_current:
                 release_entry["tracks_schema"] = TRACKS_SCHEMA_VERSION
+                if prev.get("track_artists"):
+                    release_entry["track_artists"] = True
             releases.append(release_entry)
 
         pagination = payload.get("pagination", {})
@@ -832,6 +896,7 @@ def sync_discogs_collection(force: bool = False, log_fn=print, progress_fn=None)
             else:
                 rel["tracks"] = fetched
                 rel["tracks_schema"] = TRACKS_SCHEMA_VERSION
+                rel["track_artists"] = True
             if progress_fn:
                 progress_fn(
                     idx,
@@ -890,17 +955,29 @@ def _find_matched_track(n_track: str, entries: list[dict[str, str]]) -> str:
     return ""
 
 
+def _is_credited(entry: dict[str, str], artist: str, n_track: str) -> bool:
+    """Does this tracklist entry credit the track to the artist (its own credit, as on mixes and compilations)?"""
+    credit = entry.get("artist") or ""
+    if not credit or not n_track:
+        return False
+    if artists_match(artist, credit):
+        return _track_title_matches(n_track, entry["norm"])
+    return n_track == entry["norm"] and is_short_name(artist, credit)
+
+
 def match_collection(
     artist: str,
     album: str,
     track: str,
     collection: list[dict],
     prefer_release_id: int | str | None = None,
+    prefer_format: str | None = None,
 ) -> dict | None:
     """Match a detection against the cached collection.
 
     ``prefer_release_id`` is the active (locked) release: when it is among the candidates it wins over
     other candidates, and an exact track-title hit inside it beats an album match to another release.
+    ``prefer_format`` (a ``media_format`` key) then decides between copies; it never rules a release out.
     """
     if not collection:
         return None
@@ -909,7 +986,13 @@ def match_collection(
     n_track = normalize(track)
 
     artist_releases = [r for r in collection if artists_match(artist, r.get("artist", ""))]
-    if not artist_releases:
+    # Mixes and compilations: the release credits this very track to the detected artist.
+    credited = [
+        r
+        for r in collection
+        if any(_is_credited(e, artist, n_track) for e in _extract_track_entries(r.get("tracks", []), matchable_only=True))
+    ]
+    if not artist_releases and not credited:
         return None
 
     def is_preferred(r: dict) -> bool:
@@ -934,20 +1017,33 @@ def match_collection(
         locked = [r for r in artist_releases if is_preferred(r)]
         if locked and any(e["norm"] == n_track for e in track_entries(locked[0])):
             matches = locked
+        else:
+            matches = [r for r in credited if is_preferred(r)] or matches
 
     if not matches and n_track:
         matches = [
             r
             for r in artist_releases
             if any(_track_title_matches(n_track, entry["norm"]) for entry in track_entries(r))
-        ]
+        ] or credited
 
     if matches:
-        matches = sorted(matches, key=lambda r: 0 if is_preferred(r) else 1)  # Stable: keeps collection order.
+        matches = sorted(  # Stable: keeps collection order.
+            matches,
+            key=lambda r: (
+                0 if is_preferred(r) else 1,
+                media_format.rank(r.get("format_str", ""), prefer_format) if prefer_format else 0,
+            ),
+        )
         match = matches[0].copy()
         match["clean_format_str"] = format_pressing_display(match["format_str"])
         # "Copies owned" = other releases with the SAME album title, never loose track/album look-alikes.
-        copies = [r for r in matches if r.get("norm_title") == match.get("norm_title")]
+        copies = [
+            r
+            for r in matches
+            if r.get("norm_title") == match.get("norm_title")
+            and media_format.same_media(r.get("format_str", ""), match["format_str"])  # An LP is not a copy of a CD.
+        ]
         if len(copies) > 1:
             match["clean_format_str"] += f" ({len(copies)} copies owned)"
 
@@ -956,29 +1052,174 @@ def match_collection(
     return None
 
 
-def log_missing_record(artist: str, album: str, track: str, log_fn=print) -> None:
-    existing = []
-    if MISSING_FILE.exists():
-        with MISSING_FILE.open("r", encoding="utf-8") as f:
-            existing = json.load(f)
+def has_track(release: dict, track: str) -> bool:
+    return bool(_find_matched_track(normalize(track), _extract_track_entries(release.get("tracks"), True)))
 
-    key = f"{normalize(artist)}::{normalize(album or track)}"
-    if any(item.get("key") == key for item in existing):
-        return
 
-    existing.append(
-        {
-            "key": key,
-            "artist": artist,
-            "album": album or "(Unknown Album)",
-            "detected_track": track,
-            "first_spun": datetime.now(timezone.utc).isoformat(),
+def credited_index(release: dict, artist: str, track: str) -> int:
+    """Position of this artist's track in the release's tracklist, or -1."""
+    n_track = normalize(track)
+    for i, entry in enumerate(_extract_track_entries(release.get("tracks"), True)):
+        if _is_credited({"artist": release.get("artist") or "", **entry}, artist, n_track):
+            return i
+    return -1
+
+
+DISCOGS_SEARCH_URL = "https://api.discogs.com/database/search"
+TRACKLIST_LOOKUP_MAX_RELEASES = 4  # Release pages fetched per lookup, across all searches.
+
+
+def find_release_for_tracklist(artist: str, album: str, track: str, medium: str, log_fn=print) -> dict | None:
+    """Search all of Discogs for an album that is not in the collection, to show its tracklist.
+
+    Returns a collection-shaped release marked ``off_collection``, in the ``medium`` format when there is one.
+    Only a release that contains the heard track is accepted. It is the closest match, not a known pressing,
+    so its id must never be attached to a scrobble.
+    """
+    title = re.sub(r"\s+-\s+(?:EP|Single)$", "", (album or "").strip(), flags=re.IGNORECASE)
+    title = re.sub(r"\s*[(\[].*?[)\]]", "", title).strip() or title  # "(Deluxe Edition)", "[Remastered]"
+    if not DISCOGS_TOKEN or not title:
+        return None
+    main_artist = re.split(r"\s+(?:feat\.?|ft\.?)\s+", artist, flags=re.IGNORECASE)[0]
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}", "User-Agent": USER_AGENT}
+    fmt = media_format.label(medium)
+    seen: set[int] = set()
+    try:
+        # Last try is without the artist: compilations are filed under Various or the DJ.
+        for extra in ({"artist": main_artist, "format": fmt}, {"artist": main_artist}, {"format": fmt}):
+            params = {"type": "release", "release_title": title, "per_page": 10, **extra}
+            resp = requests.get(DISCOGS_SEARCH_URL, headers=headers, params=params, timeout=15)
+            if resp.status_code != 200:
+                log_fn(f"[Discogs] Tracklist lookup failed: HTTP {resp.status_code}")
+                return None
+            for row in resp.json().get("results") or []:
+                rid = row.get("id")
+                if not isinstance(rid, int) or rid in seen:
+                    continue
+                if len(seen) >= TRACKLIST_LOOKUP_MAX_RELEASES:
+                    return None
+                seen.add(rid)
+                release = {
+                    "id": rid,
+                    "artist": artist,
+                    "title": (row.get("title") or "").split(" - ", 1)[-1],
+                    "year": row.get("year"),
+                    "format_str": format_text(row.get("formats")),
+                    "cover_image": row.get("cover_image") or "",
+                    "tracks": fetch_release_tracks(rid, headers) or [],
+                    "off_collection": True,
+                }
+                if has_track(release, track):
+                    return release
+    except Exception as e:  # noqa: BLE001 - a missing tracklist must never disturb listening.
+        log_fn(f"[Discogs] Tracklist lookup failed: {e}")
+    return None
+
+
+def search_track_releases(artist: str, track: str, medium: str, log_fn=print) -> dict[int, dict] | None:
+    """Every release on Discogs, in the ``medium`` format, that mentions this artist and track (best first)."""
+    if not DISCOGS_TOKEN or not normalize(track):
+        return None
+    main_artist = re.split(r"\s+(?:feat\.?|ft\.?)\s+", artist, flags=re.IGNORECASE)[0]
+    title = re.sub(r"\s*[(\[].*?[)\]]", "", track).strip()
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}", "User-Agent": USER_AGENT}
+    params = {"type": "release", "format": media_format.label(medium), "per_page": 100}
+    found: dict[int, dict] = {}
+    try:
+        # Few hits can mean another spelling ("Tech Itch" for "Technical Itch"), so also try the last word alone.
+        # Loose hits do no harm: find_release_by_tracks checks the real tracklists.
+        for name in dict.fromkeys((main_artist, main_artist.split()[-1] if main_artist.split() else "")):
+            resp = requests.get(
+                DISCOGS_SEARCH_URL, headers=headers, params={**params, "q": f"{name} {title}".strip()}, timeout=15
+            )
+            if resp.status_code != 200:
+                log_fn(f"[Discogs] Album lookup failed: HTTP {resp.status_code}")
+                return found or None
+            for row in resp.json().get("results") or []:
+                if isinstance(row.get("id"), int):
+                    found.setdefault(row["id"], row)
+            if len(found) >= 10:
+                break
+        return found
+    except Exception as e:  # noqa: BLE001 - a failed lookup must never disturb listening.
+        log_fn(f"[Discogs] Album lookup failed: {e}")
+        return None
+
+
+def find_release_by_tracks(heard: list[tuple[str, str]], results: list[dict[int, dict]], log_fn=print) -> dict | None:
+    """The one album that holds several heard tracks: how a DJ mix is recognized, since no track names it.
+
+    ``heard`` is (artist, track), oldest first, and ``results`` the ``search_track_releases`` answer for each.
+    The album must hold the newest track and at least one other. Pressings of one title count as one album.
+    When two albums fit equally well the answer is None: the next track will tell them apart.
+    """
+    found: dict[str, tuple[int, int, dict]] = {}  # "artist - title" -> (tracks found, best search rank, row)
+    for place, (rid, row) in enumerate(results[-1].items()):
+        count = sum(rid in r for r in results)
+        name = normalize(row.get("title") or "")
+        if count >= 2 and (name not in found or count > found[name][0]):
+            found[name] = (count, place, row)
+    best = sorted(found.values(), key=lambda f: (-f[0], f[1]))[:TRACKLIST_LOOKUP_MAX_RELEASES]
+    headers = {"Authorization": f"Discogs token={DISCOGS_TOKEN}", "User-Agent": USER_AGENT}
+    scored = []
+    for _count, _place, row in best:
+        artist, _, title = (row.get("title") or "").partition(" - ")
+        release = {
+            "id": row["id"],
+            "artist": re.sub(r"\s*\(\d+\)$|\*$", "", artist).strip(),
+            "title": title or artist,
+            "year": row.get("year"),
+            "format_str": format_text(row.get("formats")),
+            "cover_image": row.get("cover_image") or "",
+            "tracks": fetch_release_tracks(row["id"], headers) or [],
+            "off_collection": True,
+            "by_tracks": True,
         }
-    )
-    with MISSING_FILE.open("w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2, ensure_ascii=False)
+        at = [credited_index(release, a, t) for a, t in heard]
+        if at[-1] < 0 or sum(i >= 0 for i in at) < 2:
+            continue
+        in_a_row = sum(a >= 0 and b == a + 1 for a, b in zip(at, at[1:]))
+        scored.append(((sum(i >= 0 for i in at), in_a_row), release))
+    if not scored:
+        return None
+    top = max(score for score, _ in scored)
+    winners = [release for score, release in scored if score == top]
+    if len(winners) > 1:
+        names = " or ".join(f"'{r['title']}'" for r in winners)
+        log_fn(f"[Discogs] These tracks are on {names}. The next track should tell which one it is.")
+        return None
+    return winners[0]
 
-    log_fn(f"[!] NOT IN DISCOGS: '{artist} - {album or track}' logged to Missing Records.")
+
+def _write_missing_records(entries: list[dict]) -> None:
+    tmp_path = MISSING_FILE.with_suffix(".json.tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(entries, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, MISSING_FILE)
+
+
+def log_missing_record(artist: str, album: str, track: str, log_fn=print) -> str:
+    """Add an album to Missing from Collection. Returns the new entry's key, or "" when it was already listed."""
+    key = f"{key_part(artist)}::{key_part(album or track)}"
+    with _MISSING_LOCK:
+        existing = load_missing_records()
+        if not existing and MISSING_FILE.exists() and MISSING_FILE.stat().st_size > 2:
+            shutil.copy2(MISSING_FILE, MISSING_FILE.with_suffix(".json.bak"))  # Unreadable: keep a copy, start over.
+        if any(item.get("key") == key for item in existing):
+            return ""
+        existing.append(
+            {
+                "key": key,
+                "artist": artist,
+                "album": album or "(Unknown Album)",
+                "detected_track": track,
+                "first_spun": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        _write_missing_records(existing)
+
+    log_fn(f"[!] NOT IN DISCOGS: '{artist} - {album or track}' added to Missing from Collection.")
+    return key
 
 
 def load_missing_records() -> list[dict]:
@@ -1001,15 +1242,12 @@ def remove_missing_records(keys_to_remove: set[str]) -> int:
     """
     if not keys_to_remove:
         return 0
-    entries = load_missing_records()
-    kept = [e for e in entries if e.get("key") not in keys_to_remove]
-    removed = len(entries) - len(kept)
-    if removed == 0:
-        return 0
-    tmp_path = MISSING_FILE.with_suffix(".json.tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(kept, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, MISSING_FILE)
+    with _MISSING_LOCK:
+        entries = load_missing_records()
+        kept = [e for e in entries if e.get("key") not in keys_to_remove]
+        removed = len(entries) - len(kept)
+        if removed:
+            _write_missing_records(kept)
     return removed
 
 
@@ -1157,7 +1395,9 @@ def submit_listenbrainz(
     log_fn=print,
     album_artist: str = "",
     release_id=None,
+    listened_at: int | None = None,
 ) -> bool:
+    """Submit one listen. ``listened_at`` is when the track was heard (default: now)."""
     if not LISTENBRAINZ_TOKEN:
         return False
     track_metadata = {
@@ -1182,7 +1422,7 @@ def submit_listenbrainz(
         f"discogs_release_id={release_id or 'none'}, release_mbid={release_mbid or 'none'}"
     )
     # One listened_at for every attempt, so a retry never shifts the timestamp.
-    listened_at = int(time.time())
+    listened_at = int(time.time()) if listened_at is None else int(listened_at)
     payload = {
         "listen_type": "single",
         "payload": [{"listened_at": listened_at, "track_metadata": track_metadata}],

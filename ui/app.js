@@ -43,8 +43,13 @@
     sel: null,
     scrobbled: {},         // "releaseId:index" -> true
     level: FLAT_DB,
+    media: [],             // [{key, label}] formats the backend knows
+    medium: '',            // key of the format being played
     syncing: false,
     coffeeUrl: '',
+    unmatched: null,       // heard but not confirmed, shown while nothing else is playing
+    looking: false,        // a tracklist is being looked up on Discogs
+    off: null,             // unanswered record that is not in Discogs: {id, artist, track, album, art_url, held, more}
     missing: [],
     missingSel: {}         // key -> true
   };
@@ -224,6 +229,18 @@
     updateSideUI();
   }
 
+  // The list scrolls inside its own box, so bring the playing track into view.
+  function showCurrentRow() {
+    var row = $('tracks').querySelector('.is-current');
+    var box = $('trackScroll');
+    if (!row) { box.scrollTop = 0; return; }
+    var head = box.querySelector('thead').offsetHeight;   // stays put above the rows
+    var top = row.offsetTop - head;
+    if (top < box.scrollTop || top + row.offsetHeight > box.scrollTop + box.clientHeight - head) {
+      box.scrollTop = top - (box.clientHeight - head - row.offsetHeight) / 2;
+    }
+  }
+
   /* ---------- Automatic side following ----------
      state.side = side shown in the table; activeSide() = side of the spinning track.
      The view follows the active side on every detection. Picking another tab is a
@@ -241,6 +258,7 @@
     clearPeek();
     if (state.side !== activeSide()) { state.side = activeSide(); state.sel = null; renderTracks(); }
     else { updateSideUI(); }
+    showCurrentRow();
   }
   function flashSide() {
     ['sideBadge', 'sideChip'].forEach(function (id) {
@@ -252,9 +270,15 @@
   }
   function updateSideUI() {
     var now = activeSide();
-    $('sideBadge').textContent = now || 'No side';
+    var known = now && state.cur >= 0;   // before that, the first side is only a guess
+    $('sideBadge').textContent = now;
+    $('sideBadge').hidden = !known;
+    var heard = state.now || (state.unmatched && state.unmatched.waiting);
     var chip = $('sideChip');
-    chip.textContent = !now ? 'Waiting for a detection'
+    var none = state.looking ? 'Looking up the tracklist\u2026' : heard ? 'No tracklist found' : 'Waiting for a detection';
+    $('tabs').setAttribute('data-empty', state.looking || heard ? none : 'No tracklist yet');
+    chip.textContent = !now ? none
+      : !known && !state.peek ? (state.unmatched ? 'Waiting for your answer' : state.now ? 'Track not on this list' : 'Waiting for a track')
       : state.peek ? 'Viewing ' + state.side + ' \u00B7 now on ' + now
       : 'Now on ' + now + ' \u00B7 auto-follow';
     chip.classList.toggle('is-peek', state.peek);
@@ -275,6 +299,7 @@
     state.peek = side !== activeSide();
     armPeek();
     renderTracks();
+    showCurrentRow();
   }
 
   /* ---------- Now Spinning card, art column, service pills ---------- */
@@ -289,10 +314,36 @@
     setPill('pillDiscord', s.discord);
   }
 
+  // Never leave the previous album's art up while the next one loads.
+  var artWanted = '';
+  function setArt(url) {
+    var want = url || PLACEHOLDER_ART;
+    if (want === artWanted) { return; }
+    artWanted = want;
+    $('art').src = PLACEHOLDER_ART;
+    if (want === PLACEHOLDER_ART) { return; }
+    var img = new Image();
+    img.onload = function () { if (artWanted === want) { $('art').src = want; } };
+    img.src = want;
+  }
+
   function updateNow() {
     var n = state.now;
     var t = state.cur >= 0 ? tracks()[state.cur] : null;
-    var art = $('art');
+    var u = state.unmatched;
+    if (u) {
+      $('nowHead').textContent = u.waiting ? 'Heard: ' + u.artist + ' \u2014 ' + u.track : 'Listening';
+      $('nowTitle').textContent = u.track;
+      $('nowAlbum').textContent = u.artist + (u.album ? ' \u2014 ' + u.album : '');
+      $('nowSub').textContent = u.waiting ? 'Not in your Discogs collection. Waiting for your answer above.' : 'Not in your Discogs collection. Checking again to be sure\u2026';
+      $('discogsLink').hidden = true;
+      $('metaFormat').textContent = '\u2014';
+      $('metaMatch').textContent = 'Source: Shazam';
+      setArt(u.waiting ? u.art_url : '');
+      document.title = 'VinylSpin';
+      updateSideUI();
+      return;
+    }
     if (!n) {
       var waiting = state.locked && state.locked.waiting;
       $('nowHead').textContent = 'Now Spinning';
@@ -302,7 +353,7 @@
       $('discogsLink').hidden = true;
       $('metaFormat').textContent = '\u2014';
       $('metaMatch').textContent = 'Source: \u2014';
-      if (art.getAttribute('src') !== PLACEHOLDER_ART) { art.src = PLACEHOLDER_ART; }
+      setArt('');
       document.title = 'VinylSpin';
       updateSideUI();
       return;
@@ -314,13 +365,66 @@
     var link = $('discogsLink');
     link.hidden = !n.discogs_url;
     link.dataset.url = n.discogs_url || '';
-    $('discogsText').textContent = 'View release on Discogs (#' + n.release_id + ')';
+    $('discogsText').textContent = (n.closest_match ? 'Closest match on Discogs (#' : 'View release on Discogs (#') + n.release_id + ')';
     $('metaFormat').textContent = n.format || '\u2014';
     $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', local_fp: 'Local fingerprint', manual: 'Manual match' }[n.source] || n.source || '\u2014');
-    var want = n.art_url || PLACEHOLDER_ART;
-    if (art.getAttribute('src') !== want) { art.src = want; }   // skins never touch the art
+    setArt(n.art_url);   // skins never touch the art
     document.title = (listening() ? '\u25CF ' : '') + n.track + ' \u2014 VinylSpin';
     updateSideUI();
+  }
+
+  /* ---------- What is playing: vinyl, CD, cassette ---------- */
+  function renderMedium() {
+    var box = $('medium');
+    box.textContent = '';
+    state.media.forEach(function (m) {
+      var on = m.key === state.medium;
+      var b = el('button', null, m.label);
+      b.type = 'button';
+      b.dataset.key = m.key;
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String(on));
+      b.tabIndex = on ? 0 : -1;
+      b.addEventListener('click', function () { pickMedium(m.key); });
+      box.appendChild(b);
+    });
+  }
+  function pickMedium(key) { if (key !== state.medium) { call('set_medium', key).then(report); } }
+  function applyMedium(key) {
+    var hadFocus = $('medium').contains(document.activeElement);
+    state.medium = key;
+    renderMedium();
+    if (hadFocus) { $('medium').querySelector('[aria-checked="true"]').focus(); }
+  }
+
+  /* ---------- Not in Discogs: ask before scrobbling ---------- */
+  function renderOff(prompt) {
+    state.off = prompt || null;
+    $('offCard').hidden = !state.off;
+    if (!state.off) { return; }
+    var p = state.off;
+    var name = p.artist + ' \u2014 ' + p.track + (p.album ? ' (' + p.album + ')' : '');
+    $('offArt').hidden = !p.art_url;
+    if (p.art_url && $('offArt').getAttribute('src') !== p.art_url) { $('offArt').src = p.art_url; }
+    $('offName').textContent = name;
+    $('offName').title = name;
+    var note = p.held === 1 ? '1 track waiting' : p.held + ' tracks waiting';
+    if (p.more) { note += ' \u00B7 ' + p.more + ' more album' + (p.more === 1 ? '' : 's') + ' after this one'; }
+    note += ' \u00B7 still listening for the next track';
+    $('offNote').textContent = note;
+  }
+  function answerOff(method) {
+    if (!state.off) { return; }
+    var buttons = [$('offScrobble'), $('offIgnore')];
+    buttons.forEach(function (b) { b.disabled = true; });
+    call(method, state.off.id).then(function (res) {
+      buttons.forEach(function (b) { b.disabled = false; });
+      report(res);
+    });
+  }
+  function setMissingCount(n) {
+    $('missingBadge').textContent = String(n || 0);
+    $('missingBadge').classList.toggle('is-zero', !n);
   }
 
   function setStatus(status) {
@@ -346,11 +450,14 @@
     if (changedRecord) { state.scrobbled = {}; clearPeek(); }
     if (tl && sides().indexOf(state.side) < 0) { state.side = sides()[0] || ''; }
     renderTracks();
+    if (changedRecord) { showCurrentRow(); }
   }
 
   // A confirmed detection: follow the spinning track's side automatically.
   function applyNow(n) {
     var prevSide = activeSide();
+    var prevCur = state.cur;
+    var prevView = state.side;
     state.now = n;
     state.cur = n && n.track_index >= 0 ? n.track_index : -1;
     state.sel = null;
@@ -360,6 +467,8 @@
     state.side = side;
     renderTracks();
     updateNow();
+    // Not on every event: the same track again must not undo the user's scrolling.
+    if (state.cur !== prevCur || side !== prevView) { showCurrentRow(); }
     if (changed && side) {
       logLine('info', side + ' is now spinning \u2014 tracklist switched automatically');
       flashSide();
@@ -387,13 +496,16 @@
       case 'log': logLine(d.level || 'info', d.message, d.time); break;
       case 'status': setStatus(d.state); break;
       case 'services': applyServices(d); break;
-      case 'tracklist': applyTracklist(d.tracklist); break;
-      case 'now': applyNow(d); break;
-      case 'unmatched':
-        $('nowTitle').textContent = d.artist + ' \u2014 ' + d.track;
-        $('nowAlbum').textContent = 'Not in Discogs collection (pending)';
+      case 'tracklist': state.looking = !!d.looking; applyTracklist(d.tracklist); break;
+      case 'now': state.unmatched = null; applyNow(d); break;
+      case 'unmatched': state.unmatched = d; updateNow(); break;
+      case 'medium': applyMedium(d.medium); break;
+      case 'off_collection':
+        renderOff(d.prompt);
+        if (!d.prompt && state.unmatched) { state.unmatched = null; updateNow(); }
         break;
-      case 'cleared': state.now = null; state.cur = -1; updateNow(); break;
+      case 'missing': setMissingCount(d.count); break;
+      case 'cleared': state.now = null; state.unmatched = null; state.cur = -1; updateNow(); break;
       case 'scrobbled':
         if (state.tl && d.release_id === state.tl.release_id && d.track_index >= 0) {
           state.scrobbled[skey(d.track_index)] = true;
@@ -529,7 +641,7 @@
     if (!silent) { logLine('ok', 'Skin changed to ' + SKINS[name]); }
   }
 
-  /* ---------- Missing Records modal ---------- */
+  /* ---------- Missing from Collection modal ---------- */
   function showModal(id) {
     var dlg = $(id);
     if (typeof dlg.showModal === 'function') { dlg.showModal(); } else { dlg.setAttribute('open', ''); }
@@ -545,13 +657,11 @@
   function renderMissing() {
     var box = $('missingList');
     box.textContent = '';
-    var badge = $('missingBadge');
-    badge.textContent = String(state.missing.length);
-    badge.classList.toggle('is-zero', state.missing.length === 0);
+    setMissingCount(state.missing.length);
     var picked = selectedKeys();
     $('missingSearch').disabled = picked.length !== 1;
     $('missingDismiss').disabled = picked.length === 0;
-    if (!state.missing.length) { box.appendChild(el('div', 'empty-state', 'No missing records')); return; }
+    if (!state.missing.length) { box.appendChild(el('div', 'empty-state', 'Nothing is missing from your collection')); return; }
     state.missing.forEach(function (m) {
       var on = !!state.missingSel[m.key];
       var row = el('div', 'mrow' + (on ? ' is-selected' : ''));
@@ -586,10 +696,10 @@
   function dismissMissing() {
     var keys = selectedKeys();
     if (!keys.length) { return; }
-    if (!window.confirm('Remove ' + keys.length + ' record(s) from Missing Records?')) { return; }
+    if (!window.confirm('Remove ' + keys.length + ' album(s) from this list?')) { return; }
     call('remove_missing_records', keys).then(function (res) {
       if (res && res.rows) { state.missing = res.rows; state.missingSel = {}; renderMissing(); }
-      report(res, 'Removed ' + (res && res.removed || 0) + ' missing record(s)');
+      report(res, 'Removed ' + (res && res.removed || 0) + ' album(s) from Missing from Collection');
     });
   }
   function searchMissing() {
@@ -773,6 +883,10 @@
     on('inputSelect', 'change', function (e) { call('select_input', e.target.value).then(report); });
     on('btnFollow', 'click', followNow);
     on('skinSelect', 'change', function (e) { setSkin(e.target.value); });
+    // Opening the log or a question card shrinks the list: keep the playing track in view.
+    new ResizeObserver(function () {
+      if (state.cur >= 0 && !state.peek) { showCurrentRow(); }
+    }).observe($('trackScroll'));
     on('logToggle', 'click', function () { setLogOpen($('logPanel').hidden); });
     on('logCopy', 'click', copyLog);
     $('logPanel').tabIndex = 0;  // Focusable so Ctrl+A can be scoped to the log.
@@ -799,6 +913,17 @@
     on('btnOpenDataFolder', 'click', function () { call('open_data_folder').then(report); });
     on('btnGetLfmSession', 'click', beginLastfmAuth);
     on('btnFinishLfm', 'click', finishLastfmAuth);
+
+    on('medium', 'keydown', function (e) {
+      var d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+      if (!d || !state.media.length) { return; }
+      e.preventDefault();
+      var keys = state.media.map(function (m) { return m.key; });
+      pickMedium(keys[(keys.indexOf(state.medium) + d + keys.length) % keys.length]);
+    });
+    on('offScrobble', 'click', function () { answerOff('scrobble_off_collection'); });
+    on('offIgnore', 'click', function () { answerOff('ignore_off_collection'); });
+    on('offFind', 'click', function () { if (state.off) { call('search_discogs', state.off.artist, state.off.album || state.off.track).then(report); } });
 
     on('pickBtn', 'click', openPicker);
     on('unlockBtn', 'click', unlockRelease);
@@ -839,9 +964,11 @@
     state.side = activeSide();
     (s.log || []).forEach(function (l) { logLine(l.level || 'info', l.message, l.time); });
     applySync(s.sync || { running: false });
-    var badge = $('missingBadge');
-    badge.textContent = String(s.missing_count || 0);
-    badge.classList.toggle('is-zero', !s.missing_count);
+    setMissingCount(s.missing_count);
+    renderOff(s.off_collection);
+    state.media = s.media || [];
+    state.medium = s.medium || '';
+    renderMedium();
     setStatus(s.status || 'idle');
   }
 
@@ -880,16 +1007,23 @@
       });
       var status = 'idle';
       var level = FLAT_DB;
+      var medium = 'vinyl';
+      var samples = 0;   // every second Sample Now shows the "not in Discogs" card
       setInterval(function () { level = status === 'listening' ? -30 + Math.random() * 14 : FLAT_DB; }, 80);
       function svc() { var on = status === 'listening'; return { lastfm: { on: true, text: 'Last.fm: Scrobbling' }, listenbrainz: { on: true, text: 'ListenBrainz: Scrobbling' }, discord: { on: on, text: on ? 'Discord RPC: Active' : 'Discord RPC: Idle' } }; }
       function ok() { return { ok: true }; }
       return {
-        ready: function () { return { inputs: { items: [{ id: '2', label: '[2] Line In (Behringer UCA202) (MME, 2ch)', group: 'Line-In' }, { id: '1', label: '[1] Microphone Array (MME, 2ch)', group: 'Microphone' }], selected: '2' }, status: status, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
+        ready: function () { return { inputs: { items: [{ id: '2', label: '[2] Line In (Behringer UCA202) (MME, 2ch)', group: 'Line-In' }, { id: '1', label: '[1] Microphone Array (MME, 2ch)', group: 'Microphone' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
         refresh_inputs: function () { return this.ready().inputs; },
         select_input: ok,
+        set_medium: function (key) { medium = key; emit({ event: 'medium', data: { medium: key } }); return ok(); },
+        scrobble_off_collection: function () { emit({ event: 'off_collection', data: { prompt: null } }); return ok(); },
+        ignore_off_collection: function () { emit({ event: 'off_collection', data: { prompt: null } }); return ok(); },
         start_listening: function () { status = 'listening'; emit({ event: 'status', data: { state: status } }); emit({ event: 'services', data: svc() }); return ok(); },
         stop_listening: function () { status = 'idle'; emit({ event: 'status', data: { state: status } }); emit({ event: 'services', data: svc() }); return ok(); },
         sample_now: function () {
+          samples += 1;
+          if (samples % 2 === 0) { emit({ event: 'off_collection', data: { prompt: { id: 1, artist: 'Slowdive', track: 'Alison', album: 'Souvlaki', held: 2, more: 1 } } }); emit({ event: 'missing', data: { count: 2 } }); return ok(); }
           emit({ event: 'tracklist', data: { tracklist: tl } });
           emit({ event: 'now', data: { artist: tl.artist, track: 'Money', album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'shazam', track_index: 4, side: 'Side B' } });
           return ok();

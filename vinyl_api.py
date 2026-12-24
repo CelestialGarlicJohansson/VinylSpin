@@ -16,6 +16,7 @@ from urllib.parse import quote_plus, urlparse
 import requests
 from dotenv import set_key
 
+import media_format
 import vinyl_gui as vg
 from vinyl_engine import VinylEngine
 
@@ -101,10 +102,13 @@ class VinylApi:
         return {
             "inputs": eng.list_inputs(),
             "status": eng.status,
+            "media": media_format.options(),
+            "medium": vg.MEDIA_FORMAT,
             "services": eng.services(),
             "tracklist": eng.tracklist,
             "locked": eng.locked_release(),
             "now": now,
+            "off_collection": eng.off_collection_prompt(),
             "sync": sync,
             "collection_count": len(eng.collection),
             "discogs_username": vg.DISCOGS_USERNAME,
@@ -121,6 +125,9 @@ class VinylApi:
 
     def select_input(self, dev_id) -> dict:
         return self._engine.select_input(dev_id)
+
+    def set_medium(self, key) -> dict:
+        return self._engine.set_medium(key)
 
     def start_listening(self) -> dict:
         return self._engine.start_listening()
@@ -142,6 +149,13 @@ class VinylApi:
 
     def manual_match(self, index) -> dict:
         return self._engine.manual_match(index)
+
+    # ---- records not in the Discogs collection ---------------------------------------------------
+    def scrobble_off_collection(self, record_id) -> dict:
+        return self._engine.scrobble_off_collection(record_id)
+
+    def ignore_off_collection(self, record_id) -> dict:
+        return self._engine.ignore_off_collection(record_id)
 
     # ---- collection picker (Phase 1) -----------------------------------------------------------
     def search_collection(self, query) -> list[dict]:
@@ -178,7 +192,7 @@ class VinylApi:
             return {"ok": False, "error": "Add your Last.fm username in Settings first."}
         return self.open_url(f"https://www.last.fm/user/{quote_plus(name)}")
 
-    # ---- Missing Records ------------------------------------------------------------------------
+    # ---- Missing from Collection ------------------------------------------------------------------------
     def _missing_rows(self) -> list[dict]:
         return [
             {

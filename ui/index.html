@@ -16,7 +16,7 @@
       <button type="button" class="btn" id="btnSample">Sample Now</button>
       <button type="button" class="btn" id="btnSync">Sync Discogs</button>
       <button type="button" class="btn" id="missingBtn" aria-haspopup="dialog">
-        Missing Records <span class="count-badge" id="missingBadge">0</span>
+        Missing from Collection <span class="count-badge" id="missingBadge">0</span>
       </button>
       <button type="button" class="btn" id="pickBtn" aria-haspopup="dialog">Pick from Collection</button>
       <span class="lock-badge" id="lockBadge" hidden>
@@ -42,7 +42,10 @@
     <!-- Top row: audio input selector + live input waveform -->
     <section class="top-row" aria-label="Audio input">
       <div class="card audio-card">
-        <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
+        <div class="audio-head">
+          <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
+          <div class="medium" id="medium" role="radiogroup" aria-label="What are you playing?" title="What are you playing? Used for the Discord label and to match the right copy in your collection."></div>
+        </div>
         <div class="audio-row">
           <select id="inputSelect" class="select" aria-label="Audio input"></select>
           <button type="button" class="btn btn-sm" id="btnRefresh">Refresh</button>
@@ -73,7 +76,20 @@
         <section class="card" aria-label="Now spinning">
           <div class="card-head caps">
             <span class="head-text" id="nowHead">Now Spinning</span>
-            <span class="side-badge" id="sideBadge" role="status" aria-live="polite" title="Side currently spinning (detected automatically)">Side A</span>
+            <span class="side-badge" id="sideBadge" role="status" aria-live="polite" title="Side or disc playing now (detected automatically)" hidden></span>
+          </div>
+          <div class="off-card" id="offCard" role="alert" hidden>
+            <img class="off-art" id="offArt" alt="" width="48" height="48" hidden>
+            <div class="off-text">
+              <strong>Not in your Discogs collection</strong>
+              <span class="off-name" id="offName"></span>
+              <span class="off-note" id="offNote"></span>
+            </div>
+            <div class="off-actions">
+              <button type="button" class="btn btn-sm btn-go" id="offScrobble" title="Scrobble what was heard so far, and the rest of this album">Scrobble this album</button>
+              <button type="button" class="btn btn-sm" id="offIgnore" title="Don't ask about this artist again until VinylSpin is closed">Ignore</button>
+              <button type="button" class="btn btn-sm" id="offFind">Find on Discogs</button>
+            </div>
           </div>
           <div class="now-body">
             <h1 class="now-title" id="nowTitle">Nothing detected yet</h1>
@@ -87,18 +103,18 @@
           </div>
         </section>
 
-        <section class="card tracklist-card" aria-label="Record tracklist by side">
+        <section class="card tracklist-card" aria-label="Tracklist by side or disc">
           <div class="card-head caps">
-            <span class="head-text">Record Tracklist by Side</span>
+            <span class="head-text">Tracklist</span>
             <span class="side-follow">
-              <span class="side-chip" id="sideChip" aria-live="polite">Now on Side A &middot; auto-follow</span>
+              <span class="side-chip" id="sideChip" aria-live="polite">Waiting for a detection</span>
               <button type="button" class="btn btn-sm btn-follow" id="btnFollow" hidden>Back to Side A</button>
             </span>
           </div>
           <div class="tracklist-body">
-            <div class="tabs" id="tabs" role="tablist" aria-label="Record side (follows the spinning track automatically)"></div>
+            <div class="tabs" id="tabs" data-empty="No tracklist yet" role="tablist" aria-label="Side or disc (follows the playing track automatically)"></div>
             <div class="track-well" id="trackPanel" role="tabpanel">
-              <div class="track-scroll">
+              <div class="track-scroll" id="trackScroll">
                 <table class="tracks">
                   <thead>
                     <tr>
@@ -132,15 +148,15 @@
     </footer>
   </div>
 
-  <!-- Missing Records modal -->
+  <!-- Missing from Collection modal -->
   <dialog class="modal" id="missingDlg" aria-labelledby="missingTitle">
     <div class="card-head caps">
-      <span id="missingTitle">Missing Records</span>
+      <span id="missingTitle">Missing from Collection</span>
       <button type="button" class="btn btn-sm" id="missingClose" aria-label="Close dialog">&times;</button>
     </div>
     <div class="modal-body">
-      <p class="modal-note">Records heard that are not in your Discogs collection.</p>
-      <div class="modal-list" id="missingList" role="listbox" aria-label="Missing records"></div>
+      <p class="modal-note">Albums heard that are not in your Discogs collection.</p>
+      <div class="modal-list" id="missingList" role="listbox" aria-label="Albums missing from your collection"></div>
       <div class="modal-actions">
         <button type="button" class="btn" id="missingSearch">Search Discogs</button>
         <button type="button" class="btn" id="missingDismiss">Dismiss</button>

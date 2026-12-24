@@ -177,13 +177,13 @@ time {
 }
 
 /* ---------- App frame ---------- */
-/* The frame is at least one viewport tall (so the status bar sits at the
-   bottom) but may grow, so nothing is ever squeezed or clipped; the page
-   scrolls instead. The status bar is sticky and stays visible while scrolling. */
+/* The frame is exactly one window tall and never scrolls as a page: a long
+   tracklist scrolls inside its own box (.track-scroll). Only the one-column
+   layout for very narrow windows, below, lets the page grow. */
 .app {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  height: 100vh;
   min-width: 720px;
   padding: var(--sp-3) var(--sp-4) 0;
   gap: var(--sp-3);
@@ -414,6 +414,52 @@ a.btn {
   font-weight: 700;
 }
 
+.audio-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px var(--sp-3);
+}
+
+/* What is playing: Vinyl | CD | Cassette */
+.medium {
+  display: inline-flex;
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.medium button {
+  padding: 3px 12px;
+  background: var(--btn-bg);
+  border: 0;
+  border-left: 1px solid var(--border-hi);
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.medium button:first-child {
+  border-left: 0;
+}
+
+.medium button:hover {
+  background: var(--btn-bg-hover);
+  color: var(--text);
+}
+
+.medium button[aria-checked="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.medium button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .audio-row {
   display: flex;
   gap: var(--sp-2);
@@ -472,8 +518,8 @@ a.btn {
 
 /* ---------- Main: art column + info column ---------- */
 .main {
-  flex: 1 1 auto;
-  min-height: 420px;          /* Now Spinning + a usable tracklist always fit */
+  flex: 1 1 0;
+  min-height: 0;
   display: grid;
   grid-template-columns: var(--art-col) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -532,6 +578,11 @@ a.btn {
   gap: var(--sp-3);
   min-width: 0;
   min-height: 0;
+  overflow: auto;             /* last resort, when the window is too short for both cards */
+}
+
+.info-col > .card {
+  flex-shrink: 0;
 }
 
 /* ---------- Now Spinning ---------- */
@@ -540,6 +591,50 @@ a.btn {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* A record that is not in the Discogs collection: scrobbled only after the user says so. */
+.off-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--accent);
+}
+
+.off-art {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border: 1px solid var(--border-hi);
+}
+
+.off-text {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.off-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.off-note {
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+.off-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
 }
 
 .now-title {
@@ -740,6 +835,7 @@ a.btn {
 .tracks th {
   position: sticky;
   top: 0;
+  z-index: 1;
   padding: 5px var(--sp-2);
   background: var(--bg-head);
   border-bottom: 1px solid var(--border);
@@ -839,7 +935,7 @@ td.st-scrobbled::before {
 }
 
 
-/* ---------- Missing Records modal ---------- */
+/* ---------- Missing from Collection modal ---------- */
 dialog.modal {
   width: min(560px, 92vw);
   padding: 0;
@@ -925,6 +1021,15 @@ dialog.modal::backdrop {
 
 /* ---------- Narrow windows: stack instead of clipping ---------- */
 @media (max-width: 900px) {
+  .app {
+    height: auto;
+    min-height: 100vh;
+  }
+
+  .info-col {
+    overflow: visible;
+  }
+
   .top-row {
     grid-template-columns: 1fr;
   }
@@ -932,7 +1037,7 @@ dialog.modal::backdrop {
   .main {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: none;
-    min-height: 0;
+    flex-basis: auto;
   }
 
   .tracklist-card {
@@ -950,6 +1055,29 @@ dialog.modal::backdrop {
 
   .art-canvas {
     width: 200px;
+  }
+}
+
+/* Short windows: leave the room to the track rows. */
+@media (max-height: 860px) and (min-width: 901px) {
+  .info-col {
+    gap: var(--sp-2);
+  }
+
+  .tracklist-card {
+    min-height: 190px;
+  }
+
+  .tracklist-body {
+    padding-top: var(--sp-2);
+  }
+
+  .side-preview {
+    display: none;
+  }
+
+  .app .logpanel {
+    height: 104px;
   }
 }
 
@@ -981,14 +1109,20 @@ dialog.modal::backdrop {
   display: none;
 }
 
-/* Slim, theme-matched scrollbars for the status log and the page (WebView2/Chromium). */
+/* Slim, theme-matched scrollbars (WebView2/Chromium). */
 .logpanel::-webkit-scrollbar,
+.track-scroll::-webkit-scrollbar,
+.info-col::-webkit-scrollbar,
+.art-card::-webkit-scrollbar,
 html::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 .logpanel::-webkit-scrollbar-track,
+.track-scroll::-webkit-scrollbar-track,
+.info-col::-webkit-scrollbar-track,
+.art-card::-webkit-scrollbar-track,
 html::-webkit-scrollbar-track,
 .logpanel::-webkit-scrollbar-corner,
 html::-webkit-scrollbar-corner {
@@ -996,12 +1130,18 @@ html::-webkit-scrollbar-corner {
 }
 
 .logpanel::-webkit-scrollbar-thumb,
+.track-scroll::-webkit-scrollbar-thumb,
+.info-col::-webkit-scrollbar-thumb,
+.art-card::-webkit-scrollbar-thumb,
 html::-webkit-scrollbar-thumb {
   background: var(--border);
   border-radius: 4px;
 }
 
 .logpanel::-webkit-scrollbar-thumb:hover,
+.track-scroll::-webkit-scrollbar-thumb:hover,
+.info-col::-webkit-scrollbar-thumb:hover,
+.art-card::-webkit-scrollbar-thumb:hover,
 html::-webkit-scrollbar-thumb:hover {
   background: var(--text-dim);
 }
@@ -1197,7 +1337,7 @@ dialog.modal.modal-wide {
 .modal-note.is-error { color: var(--bad, #e5534b); }
 
 .tabs:empty::before {
-  content: "No record on the platter yet";
+  content: attr(data-empty);
   color: var(--text-dim);
   font-size: var(--fs-sm);
   padding: 6px var(--sp-2);

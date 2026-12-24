@@ -26,6 +26,14 @@
    Select your microphone or turntable line-in under "Audio Input", then click
    "Start Listening".
 
+   Next to it, choose what you are playing: Vinyl, CD, or Cassette. This sets the
+   label shown on Discord and picks the right copy if you own an album in more than
+   one format. VinylSpin remembers your choice.
+
+   If you play something that is not in your Discogs collection, VinylSpin adds it to
+   "Missing from Collection" and asks before scrobbling it. Click "Scrobble this album"
+   once and the whole album is scrobbled, including the tracks you already heard.
+
 5a. LOCK TO A RECORD (OPTIONAL)
    If VinylSpin keeps guessing the wrong track, click "Pick from Collection", choose
    the release you are playing, and click "Lock to this release". While locked, other

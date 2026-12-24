@@ -4,6 +4,7 @@ Kept separate from ``vinyl_engine`` so they are trivially unit-testable.
 """
 from __future__ import annotations
 
+import media_format
 import vinyl_gui as vg
 
 LINE_IN_HINTS = ("line", "uca202", "behringer", "usb audio codec")
@@ -39,7 +40,7 @@ def classify_log(message: str) -> str:
     low = message.lower()
     if message.startswith("[Error]") or "error" in low or "failed" in low:
         return "bad"
-    if message.startswith(("[Pending]", "[Cooldown]", "[!]")) or "unconfirmed" in low or "too quiet" in low:
+    if message.startswith(("[Pending]", "[Cooldown]", "[Not in Discogs]", "[!]")) or "unconfirmed" in low or "too quiet" in low:
         return "warn"
     if "in discogs collection" in low or "scrobbl" in low or "connected" in low or "saved" in low:
         return "ok"
@@ -61,7 +62,7 @@ def build_tracklist(match: dict | None) -> dict | None:
             continue
         pos = entry.get("position", "")
         side = vg._infer_side_label(pos, idx, len(raw), fmt, previous_side)
-        if vg._parse_explicit_side(pos):
+        if vg._parse_explicit_side(pos) or side.startswith("Disc"):
             previous_side = side  # Only explicit positions seed inheritance (same rule as the Tk tracklist).
         if side not in sides:
             sides.append(side)
@@ -187,6 +188,28 @@ def gate_message(hard_lock: bool, confirmed: bool, recognize: bool, forced: bool
         f"[Gate] lock={'on' if hard_lock else 'off'}, confirmed={'yes' if confirmed else 'no'}, "
         f"recognize={'yes' if recognize else 'no'} ({why})"
     )
+
+
+def pressing_text(match: dict, medium: str) -> str:
+    """Pressing details for a release, or just the format's name when the owned copy is in another format."""
+    fmt = match.get("format_str", "")
+    if media_format.is_other_format(fmt, medium):
+        return media_format.label(medium)
+    return match.get("clean_format_str") or vg.format_pressing_display(fmt or media_format.label(medium))
+
+
+def app_format_text(match: dict, medium: str) -> str:
+    """``pressing_text`` for the window, which also explains why the tracklist belongs to another format."""
+    text = pressing_text(match, medium)
+    fmt = match.get("format_str", "")
+    if media_format.is_other_format(fmt, medium):
+        text += f" (your Discogs copy: {match.get('clean_format_str') or vg.format_pressing_display(fmt)})"
+    return text
+
+
+def scrobble_release_id(match: dict, medium: str):
+    """Release id to attach to a scrobble or Discord, or None when the owned copy is not what is playing."""
+    return None if media_format.is_other_format(match.get("format_str", ""), medium) else match.get("id")
 
 
 def find_locked_track(tracks: list[dict], title: str) -> int:

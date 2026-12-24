@@ -60,6 +60,9 @@ class FakeEngine:
     def locked_release(self):
         return None
 
+    def off_collection_prompt(self):
+        return None
+
     def preview_release(self, release_id):
         return None
 
