@@ -11,7 +11,7 @@
    Click "More info" -> "Run anyway" to start VinylSpin.
 
 3. CONNECT YOUR ACCOUNTS
-   Click "Settings" in the top bar to enter:
+   Click "Settings" in the top bar (only the gear in a small window) to enter:
    - Discogs Username & Personal Access Token (for pressing details & collection matching)
    - ListenBrainz User Token (for automatic play logging)
    - Optional - Last.fm API Key, API Secret, & Session Key: If you already hold
@@ -24,10 +24,11 @@
 
 5. AUDIO INPUT
    Select your microphone or turntable line-in under "Audio Input", then click
-   "Start Listening".
+   "Start Listening". That is all most music needs: VinylSpin finds the album and
+   scrobbles every track by itself. Sections 5a and 5b are for when it needs a hand.
 
-   Next to it, choose what you are playing: Vinyl, CD, or Cassette. This sets the
-   label shown on Discord and picks the right copy if you own an album in more than
+   Under the album art, choose what you are playing: Vinyl, CD, or Cassette. This sets
+   the label shown on Discord and picks the right copy if you own an album in more than
    one format. VinylSpin remembers your choice.
 
    If you play something that is not in your Discogs collection, VinylSpin adds it to
@@ -35,12 +36,31 @@
    once and the whole album is scrobbled, including the tracks you already heard.
 
 5a. LOCK TO A RECORD (OPTIONAL)
-   If VinylSpin keeps guessing the wrong track, click "Pick from Collection", choose
-   the release you are playing, and click "Lock to this release". While locked, other
-   releases are ignored. Discord stays connected while locked. Click "Unlock" in the
-   top bar to return to automatic detection.
+   If VinylSpin keeps guessing the wrong track, or you want an exact release scrobbled,
+   such as a single, click "Pick from Collection", choose the release you are playing,
+   and click "Lock to this release". While locked, other releases are ignored. Discord stays connected while locked. Click "Unlock" next
+   to "Now Spinning" to return to automatic detection.
 
-5b. SESSION LOG
+   When the album has played to its end, the lock ends by itself, so a CD changer can go
+   straight on to the next disc. If you change to another disc in the middle of an album,
+   click "Unlock" or pick the new album.
+
+5b. TEACH VINYLSPIN AN ALBUM (OPTIONAL)
+   Most music does not need this. It is for bootlegs, live recordings, DJ mixes, and
+   rare CDs that Shazam does not know:
+   1. Lock to the album (see 5a). It must be in your Discogs collection.
+   2. Click "Start Listening" and double-click track 1 as it starts.
+   3. Let it play. Each track heard from start to finish is learned. The counter under
+      the album art shows how many.
+   4. Next time, just click "Start Listening". VinylSpin recognizes the album by itself.
+
+   If it learned an album wrong, lock to it and click "Forget" under the album art. For
+   more help, click "Tutorial" at the top, then "Deep Cuts".
+
+   Only fingerprints are saved, never audio. To choose where they are kept, open
+   "Settings" and look for "Album Learning".
+
+5c. SESSION LOG
    Each run writes a text log to %APPDATA%\VinylSpin\logs. Open that folder to review
    a session. Each file name includes the time the run started.
 

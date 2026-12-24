@@ -15,7 +15,7 @@ import numpy as np  # noqa: E402
 
 import vinyl_engine  # noqa: E402
 import vinyl_gui as vg  # noqa: E402
-from album_follow import AlbumClock, parse_length  # noqa: E402
+from album_follow import END_SEC, AlbumClock, parse_length  # noqa: E402
 
 # A Soldier's Story (Discogs 3353), with its real track lengths.
 SOLDIER = [
@@ -61,9 +61,46 @@ class ClockTests(unittest.TestCase):
             self.log += [(e, (clock or self.clock).index, round(self.now - 1000)) for e in (clock or self.clock).hear(loud, STEP, self.now)]
 
     def test_whole_album_changes_tracks_on_time_then_ends(self):
-        self.play(sum(LENGTHS))
+        self.play(sum(LENGTHS) + END_SEC)  # No silence at the end: it stops by itself after a while.
         starts = [sum(LENGTHS[:i]) for i in range(1, 16)]
-        self.assertEqual(self.log, [("track", i + 1, s) for i, s in enumerate(starts)] + [("ended", 15, sum(LENGTHS))])
+        end = sum(LENGTHS) + END_SEC
+        self.assertEqual(self.log, [("track", i + 1, s) for i, s in enumerate(starts)] + [("ended", 15, end)])
+
+    def test_silence_around_the_end_ends_the_album(self):
+        for early in (25, 8, 0, -20):
+            clock = AlbumClock([60, 100], ["CD"] * 2, 1, self.now)
+            self.log.clear()
+            began = self.now
+            self.play(100 - early, clock=clock)
+            self.play(12, loud=False, clock=clock)
+            self.assertEqual([e[0] for e in self.log], ["ended"], early)
+            self.assertAlmostEqual(clock.ended_at - began, 100 - early, delta=STEP)
+
+    def test_a_pause_well_before_the_end_is_a_pause(self):
+        clock = AlbumClock([60, 100], ["CD"] * 2, 1, self.now)
+        self.play(60, clock=clock)
+        self.play(600, loud=False, clock=clock)
+        self.play(20, clock=clock)
+        self.assertEqual([e[0] for e in self.log], ["paused", "resumed"])
+
+    def test_last_track_of_unknown_length_ends_after_twenty_seconds_of_silence(self):
+        clock = AlbumClock([0, 0], ["CD"] * 2, 1, self.now)
+        self.play(200, clock=clock)
+        self.play(19, loud=False, clock=clock)
+        self.assertEqual([e[0] for e in self.log], ["paused"])
+        self.play(1, loud=False, clock=clock)
+        self.assertEqual([e[0] for e in self.log], ["paused", "ended"])
+
+    def test_a_long_silence_may_mean_another_disc(self):
+        self.play(60)
+        self.play(10, loud=False)
+        self.play(1)
+        self.assertFalse(self.clock.doubtful)
+        self.play(16, loud=False)
+        self.play(1)
+        self.assertTrue(self.clock.doubtful)
+        self.clock.move_to(3, self.now)
+        self.assertEqual((self.clock.doubtful, self.clock.exact), (False, True))
 
     def test_pause_stops_the_clock(self):
         self.play(60)
@@ -101,12 +138,24 @@ class ClockTests(unittest.TestCase):
 
     def test_end_of_side_and_unknown_length_do_not_move_on(self):
         sides = AlbumClock([10, 10], ["Side A", "Side B"], 0, self.now)
-        self.play(11, clock=sides)
+        self.play(10, clock=sides)
+        self.play(12, loud=False, clock=sides)
         self.assertEqual((sides.index, self.log[0][0]), (0, "ended"))
         self.log.clear()
         unknown = AlbumClock([10, 0, 10], ["CD"] * 3, 0, self.now)
         self.play(500, clock=unknown)
         self.assertEqual((unknown.index, [e[0] for e in self.log]), (1, ["track"]))
+
+    def test_unknown_length_needs_the_full_fifteen_seconds(self):
+        clock = AlbumClock([0, 60], ["CD"] * 2, 0, self.now)
+        self.play(14, clock=clock)
+        self.assertFalse(clock.scrobble_due())
+        self.play(1, clock=clock)
+        self.assertTrue(clock.scrobble_due())
+
+    def test_start_of_other_tracks(self):
+        clock = AlbumClock([10, 20, 0, 30, 40], ["A", "A", "A", "A", "B"], 1, 1000)
+        self.assertEqual([clock.start_of(i) for i in range(5)], [990, 1000, 1020, None, None])
 
     def test_only_a_track_heard_from_its_start_is_uninterrupted(self):
         self.assertFalse(self.clock.interrupted)  # Clicked as it started.
@@ -164,7 +213,6 @@ class EngineTests(unittest.TestCase):
             mock.patch.object(vinyl_engine.session_log, "write", lambda *_: None),
             mock.patch.object(vinyl_engine, "threading", mock.Mock(Thread=InlineThread)),
             mock.patch.object(vinyl_engine.time, "time", lambda: self.now),
-            mock.patch.object(vg, "save_local_fingerprint", lambda *_a, **_k: False),
             mock.patch.object(vg, "submit_listenbrainz", self.record),
         ):
             p.start()
@@ -189,7 +237,11 @@ class EngineTests(unittest.TestCase):
     def test_one_click_scrobbles_the_whole_album(self):
         self.assertTrue(self.eng.lock_release(3353, track_index=0)["ok"])
         self.assertEqual(self.last("follow"), {"state": "following", "remaining": 112, "last": False})
-        self.play(sum(LENGTHS) + 2)
+        self.play(sum(LENGTHS) - 8)
+        self.assertTrue(self.eng.session.hard_lock)
+        self.play(12, loud=False)
+        self.assertFalse(self.eng.session.hard_lock)
+        self.assertIn(("unlocked", {}), self.events)
         self.assertEqual(self.sent, [(a, t, sum(LENGTHS[:i])) for i, (a, t, _) in enumerate(SOLDIER)])
         self.assertEqual(self.last("now")["track"], "BS9")
         self.assertEqual(self.last("follow"), {"state": "ended", "side": "CD", "last": True})
@@ -199,11 +251,12 @@ class EngineTests(unittest.TestCase):
     def test_end_of_a_side_asks_for_the_next_track(self):
         self.eng.collection = [soldier(sides=["1-%d" % i if i < 9 else "2-%d" % i for i in range(1, 17)])]
         self.eng.lock_release(3353, track_index=7)
-        self.play(LENGTHS[7] + 5)
+        self.play(LENGTHS[7] - 5)
+        self.play(12, loud=False)
+        self.assertTrue(self.eng.session.hard_lock)
         self.assertEqual(self.last("follow"), {"state": "ended", "side": "Disc 1", "last": False})
-        self.assertTrue(self.eng._seek)
         self.eng.manual_match(8)
-        self.assertEqual((self.eng._follow.index, self.eng._seek), (8, False))
+        self.assertEqual(self.eng._follow.index, 8)
 
     def test_stopping_the_disc_at_a_change_scrobbles_nothing_more(self):
         self.eng.lock_release(3353, track_index=0)
@@ -248,7 +301,46 @@ class EngineTests(unittest.TestCase):
         for _ in range(3):
             self.heard("Stack")  # The next track is already being mixed in.
             self.heard("Unknown", "Somebody")
-        self.assertEqual((self.eng._follow.index, self.eng._follow_vote), (5, -1))
+        self.assertEqual((self.eng._follow.index, self.eng._follow_vote[0]), (5, -1))
+
+    def test_shazam_naming_the_track_before_never_moves_an_exact_clock(self):
+        self.eng.lock_release(3353, track_index=5)
+        self.play(LENGTHS[5] + 100)
+        for _ in range(3):
+            self.heard("Deception")  # Still playing underneath.
+            self.play(30)
+        self.assertEqual(self.eng._follow.index, 6)
+        self.assertEqual([s[1] for s in self.sent], ["Deception", "Stack"])
+
+    def test_an_old_answer_is_not_twice_in_a_row(self):
+        self.eng.lock_release(3353, track_index=1)
+        self.play(20)
+        self.heard("Stack")
+        self.play(200)
+        self.heard("Stack")
+        self.assertEqual(self.eng._follow.index, 1)
+
+    def test_a_corrected_track_is_scrobbled_once(self):
+        self.eng.lock_release(3353, track_index=1)
+        self.play(LENGTHS[1] + 20)
+        for _ in range(2):  # A wrong answer from Shazam moves the clock to track 7...
+            self.heard("Stack")
+            self.play(30)
+        self.assertFalse(self.eng._follow.exact)
+        for _ in range(2):  # ...and a right one back to track 3, which already counted.
+            self.heard("Sawn Off", "Usual Suspects")
+            self.play(30)
+        self.assertEqual(self.eng._follow.index, 2)
+        self.assertEqual([s[1] for s in self.sent], ["The Beckoning", "Sawn Off", "Stack"])
+        self.play(LENGTHS[2])
+        self.assertEqual([s[1] for s in self.sent][3:], ["Photon (Remix)"])
+
+    def test_clicking_a_track_again_counts_again(self):
+        self.eng.lock_release(3353, track_index=1)
+        self.play(LENGTHS[1] + 400)
+        self.eng.manual_match(1)
+        self.play(LENGTHS[1] + 20)
+        self.assertEqual([s[1] for s in self.sent], ["The Beckoning", "Sawn Off", "Photon (Remix)", "The Beckoning", "Sawn Off"])
 
     def test_unlock_stop_and_a_new_lock_end_following(self):
         for end in (self.eng.unlock, lambda: self.eng.lock_release(3353)):
@@ -266,8 +358,9 @@ class EngineTests(unittest.TestCase):
     def test_without_lengths_it_stays_on_the_clicked_track(self):
         self.eng.collection = [soldier(lengths=False)]
         self.eng.lock_release(3353, track_index=0)
-        self.assertIsNone(self.eng._follow)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.last("follow"), {"state": "following", "remaining": None, "last": False})
+        self.play(900)
+        self.assertEqual((self.eng._follow.index, len(self.sent)), (0, 1))
 
     def test_lengths_that_arrive_after_the_click_still_start_the_clock(self):
         rel = soldier(lengths=False)
@@ -302,10 +395,10 @@ class EngineTests(unittest.TestCase):
         self.eng.lock_release(3353)
         match = self.eng.collection[0]
         self.eng._follow_detected(match, 6, self.now)
-        self.assertEqual((self.eng._follow, self.eng._seek), (None, True))
+        self.assertIsNone(self.eng._follow)
         self.eng._last_hit_ts = self.now - 27  # The track before it was still heard one sample ago.
         self.eng._follow_detected(match, 6, self.now)
-        self.assertEqual((self.eng._follow.index, self.eng._seek), (6, False))
+        self.assertEqual(self.eng._follow.index, 6)
         self.assertLess(self.eng._follow.elapsed(self.now), 27)
         self.eng._last_hit_ts, self.eng._sound_since = 0.0, self.now - 14
         self.eng._follow_detected(match, 0, self.now)
@@ -345,7 +438,7 @@ class EngineTests(unittest.TestCase):
 
         def fake_record(*_a, **_k):
             self.eng.stop_event.set()  # Back in the normal loop: following is over.
-            return None, [], -90.0, -78.0
+            return None, None, -90.0, -78.0
 
         async def fake_connect(*_a, **_k):
             return rpc

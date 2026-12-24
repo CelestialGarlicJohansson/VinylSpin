@@ -31,6 +31,7 @@ LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 SILENCE_RMS_THRESHOLD = 0.0025  # ~ -52.0 dBFS; preserves quiet line-in passages while skipping dead air
 SILENCE_SLEEP_SECONDS = 2.0  # Fast wake-up poll when needle is up / silent
 WAKE_PROBE_SECONDS = 0.6     # Quick RMS probe before full capture
+# The LocalFP code (one average tone per track) is no longer used: album_prints.py replaced it.
 LOCAL_FP_SIMILARITY_THRESHOLD = 0.80  # Cosine of MEAN-CENTERED vectors (raw cosine is ~all spectral tilt; 0.92 raw was meaningless)
 LOCAL_FP_MARGIN = 0.05  # Best key must beat the second-best distinct key by this much
 LOCAL_FP_MIN_KEYS = 5  # Mean-centering needs a few distinct tracks to be meaningful; fewer -> no local match
@@ -67,6 +68,7 @@ CACHE_FILE = APP_DATA_DIR / "collection_cache.json"
 MISSING_FILE = APP_DATA_DIR / "missing_from_discogs.json"
 RECENT_SCROBBLES_FILE = APP_DATA_DIR / "recent_scrobbles.json"
 LOCAL_FINGERPRINTS_FILE = APP_DATA_DIR / "local_fingerprints.json"
+DEFAULT_PRINTS_DIR = APP_DATA_DIR / "album_prints"
 MB_OVERRIDES_FILE = APP_DATA_DIR / "mbid_overrides.json"  # {"<discogs_release_id>": "<mbid or musicbrainz.org/release URL>"}; separate from the Discogs cache so re-syncs never wipe it
 
 DISCOGS_USERNAME = os.getenv("DISCOGS_USERNAME", "").strip()
@@ -83,6 +85,9 @@ RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
 INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
 SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
 MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))  # What is playing: vinyl | cd | cassette
+ALBUM_PRINTS_DIR = os.getenv("ALBUM_PRINTS_DIR", "").strip()  # Folder of the learned albums; empty = DEFAULT_PRINTS_DIR
+UI_SKIN = os.getenv("UI_SKIN", "").strip()  # Colors of the window. ui/app.js knows the names and has the default.
+SHOW_GUIDE = os.getenv("SHOW_GUIDE", "1").strip() != "0"  # Tutorial on the main screen while nothing is playing
 LISTENBRAINZ_TIMEOUT_SEC = 20  # Submits timed out at 10 s during live spins.
 LISTENBRAINZ_MAX_ATTEMPTS = 2  # One retry for timeouts, connection errors, and 5xx only.
 LISTENBRAINZ_RETRY_BACKOFF_SEC = 2
@@ -96,7 +101,7 @@ def reload_config() -> None:
     global DISCOGS_USERNAME, DISCOGS_TOKEN, DISCORD_APP_ID, LISTENBRAINZ_TOKEN
     global LASTFM_API_KEY, LASTFM_API_SECRET, LASTFM_SESSION_KEY
     global LISTEN_INTERVAL_SEC, RECORD_SECONDS, INACTIVITY_TIMEOUT_SEC, SCROBBLE_COOLDOWN_SEC, USER_AGENT
-    global MEDIA_FORMAT
+    global MEDIA_FORMAT, ALBUM_PRINTS_DIR, UI_SKIN, SHOW_GUIDE
 
     load_dotenv(ENV_PATH, override=True)
     DISCOGS_USERNAME = os.getenv("DISCOGS_USERNAME", "").strip()
@@ -113,6 +118,9 @@ def reload_config() -> None:
     INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
     SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
     MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))
+    ALBUM_PRINTS_DIR = os.getenv("ALBUM_PRINTS_DIR", "").strip()
+    UI_SKIN = os.getenv("UI_SKIN", "").strip()
+    SHOW_GUIDE = os.getenv("SHOW_GUIDE", "1").strip() != "0"
     USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"
 
 
@@ -1543,8 +1551,8 @@ def record_audio_snippet(
     log_fn=print,
     level_fn=None,
     should_abort=None,
-) -> tuple[str | None, list[float], float, float]:
-    """Record a snippet, measure signal levels, extract local fingerprint, and write a 16-bit WAV.
+) -> tuple[str | None, np.ndarray | None, float, float]:
+    """Record a snippet, measure signal levels, normalize it, and write a 16-bit WAV.
 
     ``level_fn(rms_db)`` (optional) is called ~20x/s during capture for a live meter; ``should_abort()``
     (optional) ends the capture early (returns the silent result). With neither, behaviour is unchanged.
@@ -1580,20 +1588,19 @@ def record_audio_snippet(
         ):
             while got < total:
                 if should_abort is not None and should_abort():
-                    return None, [], -120.0, -120.0
+                    return None, None, -120.0, -120.0
                 time.sleep(0.05)
         recording = np.concatenate(blocks)[:total] if blocks else np.zeros((0, 1), dtype=np.float32)
 
     rms, rms_db, peak_db = compute_audio_metrics(recording)
     if rms < SILENCE_RMS_THRESHOLD:
         log_fn(f"[Audio] Too quiet / silent (RMS {rms_db:.1f} dB, peak {peak_db:.1f} dB) \u2014 skipping lookup.")
-        return None, [], rms_db, peak_db
+        return None, None, rms_db, peak_db
 
     normalized = normalize_for_recognition(recording, target_peak=0.85)
-    fingerprint = extract_spectral_fingerprint(normalized, sample_rate=sample_rate)
     wav_path = write_snippet(normalized, sample_rate)
     log_fn(f"[Audio] Captured {seconds}s snippet (RMS {rms_db:.1f} dB, peak {peak_db:.1f} dB).")
-    return wav_path, fingerprint, rms_db, peak_db
+    return wav_path, normalized.reshape(-1), rms_db, peak_db
 
 
 async def identify_track(shazam: Shazam, wav_path: str, log_fn=print) -> dict | None:

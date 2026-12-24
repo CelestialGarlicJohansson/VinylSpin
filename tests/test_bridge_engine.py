@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -12,7 +13,6 @@ import numpy as np  # noqa: E402
 
 import vinyl_engine  # noqa: E402
 import vinyl_gui as vg  # noqa: E402
-from engine_helpers import LEARN_SAMPLES_PER_TRACK  # noqa: E402
 
 
 class EngineMeterTests(unittest.TestCase):
@@ -46,57 +46,6 @@ class EngineMeterTests(unittest.TestCase):
         self.assertFalse(vinyl_engine.VinylEngine(lambda *_: None).manual_match(0)["ok"])
 
 
-class ListenLoopIdleTests(unittest.TestCase):
-    """Runs the real _listen_loop so names used only inside the loop are checked at runtime.
-
-    Audio capture, Shazam, and Discord RPC are stubbed; the loop itself is not.
-    """
-
-    def _run(self, eng):
-        import asyncio
-
-        rpc = mock.AsyncMock()
-        rpc.update = mock.AsyncMock()
-
-        async def fake_connect(*_a, **_k):
-            return rpc
-
-        def fake_record(*_a, **_k):
-            return None, [], -40.0, -10.0
-
-        async def run():
-            with mock.patch.object(vinyl_engine.vg, "connect_discord_rpc", fake_connect), mock.patch.object(
-                vinyl_engine.vg, "record_audio_snippet", fake_record
-            ), mock.patch.object(vinyl_engine.Shazam, "__init__", lambda self, *a, **k: None):
-                # Stop after the first idle entry so the test returns.
-                async def stop_soon():
-                    await asyncio.sleep(0.2)
-                    eng.stop_event.set()
-                    eng.wake_event.set()
-
-                task = asyncio.create_task(stop_soon())
-                await eng._listen_loop(None)
-                await task
-
-        asyncio.run(run())
-
-    def test_idle_branch_runs_without_error_for_a_learned_locked_track(self):
-        events: list[tuple[str, dict]] = []
-        eng = vinyl_engine.VinylEngine(lambda ev, data: events.append((ev, data)))
-        eng.collection = [dict(HALL_NASH)]
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            eng.lock_release(22896725, track_index=2)
-        eng._learn["learned"] = LEARN_SAMPLES_PER_TRACK
-        eng.stop_event.clear()
-        eng.wake_event.clear()
-
-        self._run(eng)
-
-        messages = [d.get("message", "") for ev, d in events if ev == "log"]
-        self.assertFalse(any("[Error]" in m for m in messages), messages)
-        self.assertTrue(any("Idle: no capture" in m for m in messages), messages)
-
-
 class CaptureLevelTests(unittest.TestCase):
     def test_streaming_capture_reports_levels(self):
         levels: list[float] = []
@@ -114,10 +63,11 @@ class CaptureLevelTests(unittest.TestCase):
                 return False
 
         with mock.patch.object(vg.sd, "InputStream", FakeStream):
-            wav, _fp, rms_db, _peak = vg.record_audio_snippet(None, 0.15, 44100, lambda *_: None, levels.append)
+            wav, samples, rms_db, _peak = vg.record_audio_snippet(None, 0.15, 44100, lambda *_: None, levels.append)
         self.assertEqual(len(levels), 3)
         self.assertAlmostEqual(levels[0], -20.0, places=0)
         self.assertIsNotNone(wav)
+        self.assertEqual(samples.shape, (int(0.15 * 44100),))
         self.assertAlmostEqual(rms_db, -20.0, places=0)
         os.remove(wav)
 
@@ -135,7 +85,7 @@ class CaptureLevelTests(unittest.TestCase):
         with mock.patch.object(vg.sd, "InputStream", IdleStream):
             wav, fp, rms_db, _ = vg.record_audio_snippet(None, 5, 44100, lambda *_: None, None, lambda: True)
         self.assertIsNone(wav)
-        self.assertEqual(fp, [])
+        self.assertIsNone(fp)
         self.assertEqual(rms_db, -120.0)
 
 
@@ -183,7 +133,7 @@ class PickerLockTests(unittest.TestCase):
         self.assertEqual(self.eng.tracklist["release_id"], 22896725)
         self.assertEqual(self.eng.tracklist["sides"], ["Side A", "Side B"])
         self.assertIn(
-            ("locked", {"release_id": 22896725, "title": "Hall & Nash", "artist": "Westside Gunn & Conway", "art_url": "", "waiting": True}),
+            ("locked", {"release_id": 22896725, "title": "Hall & Nash", "artist": "Westside Gunn & Conway", "art_url": "", "waiting": True, "learned": 0, "total": 4, "available": True}),
             self.events,
         )
 
@@ -265,50 +215,6 @@ class PickerLockTests(unittest.TestCase):
         self.assertFalse(self.eng.is_listening())
         self.assertEqual(len(self.eng._rpc_queue), 1)
 
-    def test_confirmed_double_click_starts_learning_under_lock(self):
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            self.eng.lock_release(22896725, track_index=2)
-        self.assertIsNotNone(self.eng._learn)
-        self.assertEqual(self.eng._learn["track"], "Schism")
-        self.assertEqual(self.eng._learn["release_id"], 22896725)
-        self.assertEqual(self.eng._learn["learned"], 0)
-
-    def test_learning_saves_under_the_locked_release_key(self):
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            self.eng.lock_release(22896725, track_index=2)
-        with mock.patch.object(vinyl_engine.vg, "save_local_fingerprint", return_value=True) as save:
-            self.eng._maybe_learn([0.1, 0.2, 0.3])
-        self.assertEqual(save.call_args.kwargs["release_id"], 22896725)
-        self.assertEqual(save.call_args.kwargs["track"], "Schism")
-        self.assertTrue(save.call_args.kwargs["confirmed"])
-        self.assertEqual(self.eng._learn["learned"], 1)
-
-    def test_learning_stops_at_the_cap(self):
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            self.eng.lock_release(22896725, track_index=2)
-        with mock.patch.object(vinyl_engine.vg, "save_local_fingerprint", return_value=True) as save:
-            for _ in range(10):
-                self.eng._maybe_learn([0.1])
-        self.assertEqual(save.call_count, LEARN_SAMPLES_PER_TRACK)
-
-    def test_no_learning_without_a_lock(self):
-        with mock.patch.object(vinyl_engine.vg, "save_local_fingerprint", return_value=True) as save:
-            self.eng._maybe_learn([0.1])
-        save.assert_not_called()
-
-    def test_unlock_stops_learning(self):
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            self.eng.lock_release(22896725, track_index=2)
-        self.eng.unlock()
-        self.assertIsNone(self.eng._learn)
-
-    def test_start_stop_cycle_keeps_locked_track_so_no_recognition(self):
-        # Regression for the Start-after-double-click case: Start must not forget the locked track.
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            self.eng.lock_release(22896725, track_index=2)
-        self.eng.session.drop_pending()  # What the listen loop does on every Start.
-        self.assertFalse(vinyl_engine.should_recognize(self.eng.session.hard_lock, self.eng.session.last_track_key != "", False))
-
     def test_double_click_wakes_an_idle_loop(self):
         with mock.patch.object(vinyl_engine.threading, "Thread"):
             self.eng.lock_release(22896725)
@@ -323,20 +229,6 @@ class PickerLockTests(unittest.TestCase):
         self.eng.wake_event.clear()
         self.eng.unlock()
         self.assertTrue(self.eng.wake_event.is_set())
-
-    def test_learned_track_is_idle_state(self):
-        with mock.patch.object(vinyl_engine.threading, "Thread"):
-            self.eng.lock_release(22896725, track_index=2)
-        self.eng._learn["learned"] = LEARN_SAMPLES_PER_TRACK
-        self.assertTrue(
-            vinyl_engine.should_idle(
-                self.eng.session.hard_lock,
-                self.eng.session.last_track_key != "",
-                self.eng._learn["learned"],
-                LEARN_SAMPLES_PER_TRACK,
-                self.eng._sample_forced,
-            )
-        )
 
     def test_sample_now_sets_forced_flag_only_while_listening(self):
         self.assertFalse(self.eng.sample_now()["ok"])
@@ -359,7 +251,8 @@ class PickerLockTests(unittest.TestCase):
         self.eng.lock_release(22896725)
         self.assertEqual(
             self.eng.locked_release(),
-            {"release_id": 22896725, "artist": "Westside Gunn & Conway", "title": "Hall & Nash", "art_url": "", "waiting": True},
+            {"release_id": 22896725, "artist": "Westside Gunn & Conway", "title": "Hall & Nash", "art_url": "", "waiting": True,
+             "learned": 0, "total": 4, "available": True},
         )
         self.eng.unlock()
         self.assertIsNone(self.eng.locked_release())
@@ -463,15 +356,20 @@ class RestartDedupTests(unittest.TestCase):
         self.assertEqual(self._scrobbled(), [])  # The click's own scrobble thread is stubbed out.
         self.assertEqual(self.rpc.update.call_count, 2)  # Queued on the first Start, restored on the second.
 
-    def test_locked_restart_restores_discord_without_recognition(self):
+    def test_locked_restart_restores_discord_at_once(self):
         with mock.patch.object(vinyl_engine.threading, "Thread"):
             self.eng.lock_release(22896725, track_index=1)
 
         def capture(*_a, **_k):
             self.eng.stop_event.set()
-            return None, [], -20.0, -10.0
+            return None, None, -20.0, -10.0
 
-        with mock.patch.object(vg, "record_audio_snippet", capture):
+        @contextmanager
+        def stream(*_a, **_k):
+            self.eng.stop_event.set()
+            yield
+
+        with mock.patch.object(vg, "record_audio_snippet", capture), mock.patch.object(vg, "open_capture", stream):
             self._listen()
             first = self.rpc.update.call_args.kwargs
             self.rpc.update.reset_mock()

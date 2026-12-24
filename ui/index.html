@@ -7,34 +7,35 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <!-- Shapes used in more than one place -->
+  <svg class="shapes" aria-hidden="true"><defs>
+    <g id="pawShape"><ellipse cx="20" cy="26" rx="10" ry="8.5"/><ellipse cx="7.5" cy="18" rx="4" ry="5.5"/><ellipse cx="15" cy="10" rx="4" ry="6"/><ellipse cx="25" cy="10" rx="4" ry="6"/><ellipse cx="32.5" cy="18" rx="4" ry="5.5"/></g>
+    <g id="catFace">
+      <path fill="#f59a44" d="M9 24 7 4 22 12ZM39 24 41 4 26 12Z"/><path fill="#ff8fa3" d="M11.500 17 10.500 9 17 12.500ZM36.500 17 37.500 9 31 12.500Z"/>
+      <ellipse cx="24" cy="27" rx="17" ry="15" fill="#f59a44"/><path fill="none" stroke="#c45f17" stroke-width="2" stroke-linecap="round" d="M24 13v5M19.500 14l1 4M28.500 14l-1 4"/>
+      <path fill="none" stroke="#16c5b8" stroke-width="3.5" d="M6 27C5 4 43 4 42 27"/><rect x="2" y="22" width="7" height="13" rx="3.5" fill="#0e8f86"/><rect x="39" y="22" width="7" height="13" rx="3.5" fill="#0e8f86"/>
+      <ellipse cx="17.500" cy="26" rx="2.7" ry="3.5" fill="#1b1830"/><ellipse cx="30.500" cy="26" rx="2.7" ry="3.5" fill="#1b1830"/>
+      <path fill="#e94057" d="M21.800 31h4.400L24 33.500Z"/><path fill="none" stroke="#7a3b12" stroke-width="1.500" stroke-linecap="round" d="M24 34c-1 3-5 3-5.500.5M24 34c1 3 5 3 5.500.5"/>
+    </g>
+  </defs></svg>
+
   <div class="app" id="app">
 
     <!-- Toolbar: listening controls (the OS provides the real window chrome) -->
     <header class="toolbar" aria-label="Listening controls">
-      <button type="button" class="btn btn-go" id="btnStart">&#9654; Start Listening</button>
-      <button type="button" class="btn btn-stop" id="btnStopListen" disabled>&#9632; Stop</button>
-      <button type="button" class="btn" id="btnSample">Sample Now</button>
-      <button type="button" class="btn" id="btnSync">Sync Discogs</button>
-      <button type="button" class="btn" id="missingBtn" aria-haspopup="dialog">
-        Missing from Collection <span class="count-badge" id="missingBadge">0</span>
+      <!-- One line at every width: at-* parts show only where the bar has room for them (styles.css) -->
+      <button type="button" class="btn btn-go" id="btnStart" title="Start Listening"><span>&#9654; Start<span class="at-medium"> Listening</span></span></button>
+      <button type="button" class="btn btn-stop" id="btnStopListen" title="Stop Listening" disabled>&#9632; Stop</button>
+      <button type="button" class="btn" id="btnSample" title="Take a sample right now"><span>Sample<span class="at-medium"> Now</span></span></button>
+      <button type="button" class="btn tnum" id="btnSync" title="Sync Discogs"><span id="syncIdle">Sync<span class="at-medium"> Discogs</span></span><span id="syncBusy" hidden>Sync<span class="at-medium">ing</span> <span id="syncCount"></span></span></button>
+      <button type="button" class="btn" id="missingBtn" title="Missing from Collection" aria-haspopup="dialog">
+        <span>Missing<span class="at-medium"> from Collection</span></span> <span class="count-badge" id="missingBadge">0</span>
       </button>
-      <button type="button" class="btn" id="pickBtn" aria-haspopup="dialog">Pick from Collection</button>
-      <span class="lock-badge" id="lockBadge" hidden>
-        <span id="lockText">Locked</span>
-        <button type="button" class="btn btn-sm" id="unlockBtn">Unlock</button>
-      </span>
+      <button type="button" class="btn" id="pickBtn" title="Pick from Collection" aria-haspopup="dialog"><span>Pick <span class="at-medium">from Collection</span><span class="at-small">Album</span></span></button>
       <div class="toolbar-end">
-        <label class="skin-field" for="skinSelect">
-          Skin
-          <select id="skinSelect" class="select" aria-label="Skin (colors only)">
-            <option value="midnight-cobalt">Midnight Cobalt</option>
-            <option value="classic-slate">Classic Slate</option>
-            <option value="dark-olive">Dark Olive</option>
-          </select>
-        </label>
-        <button type="button" class="btn" id="btnSettings" aria-haspopup="dialog"><span aria-hidden="true">&#9881;</span> Settings</button>
-        <a class="btn btn-coffee" id="btnCoffee" href="#"><span aria-hidden="true">&#9749;</span> Buy Me a Coffee</a>
-        <span class="sync-line tnum" id="syncLine" hidden></span>
+        <button type="button" class="btn" id="btnTutorial" title="How VinylSpin works" aria-haspopup="dialog"><svg class="cat-face" viewBox="0 0 48 44" aria-hidden="true"><use href="#catFace"/></svg> Tutorial</button>
+        <button type="button" class="btn" id="btnSettings" title="Settings" aria-label="Settings" aria-haspopup="dialog"><span aria-hidden="true">&#9881;</span><span class="at-large">Settings</span></button>
+        <a class="btn btn-coffee" id="btnCoffee" href="#" title="Buy Me a Coffee" aria-label="Buy Me a Coffee"><span aria-hidden="true">&#9749;</span><span class="at-full">Buy Me a Coffee</span></a>
         <span class="listen-pill is-idle" id="listenPill" role="status"><span class="dot"></span><span id="listenText">Idle</span></span>
       </div>
     </header>
@@ -42,10 +43,7 @@
     <!-- Top row: audio input selector + live input waveform -->
     <section class="top-row" aria-label="Audio input">
       <div class="card audio-card">
-        <div class="audio-head">
-          <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
-          <div class="medium" id="medium" role="radiogroup" aria-label="What are you playing?" title="What are you playing? Used for the Discord label and to match the right copy in your collection."></div>
-        </div>
+        <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
         <div class="audio-row">
           <select id="inputSelect" class="select" aria-label="Audio input"></select>
           <button type="button" class="btn btn-sm" id="btnRefresh">Refresh</button>
@@ -60,7 +58,7 @@
 
     <!-- Main: art column + info column -->
     <main class="main">
-      <aside class="card art-card" aria-label="Album art">
+      <aside class="card art-card" aria-label="Album and format">
         <img id="art" class="art-canvas" alt="Album art" width="480" height="480">
         <a class="discogs-link" id="discogsLink" href="#" hidden>
           <span aria-hidden="true">&#8599;</span>
@@ -70,12 +68,29 @@
           <li><span aria-hidden="true">&#9673;</span> <span id="metaFormat">&mdash;</span></li>
           <li><span aria-hidden="true">&#8776;</span> <span id="metaMatch">Source: &mdash;</span></li>
         </ul>
+        <section class="learn" id="learnBox" aria-label="Album learning" hidden>
+          <div class="learn-head">
+            <span class="learn-count tnum" id="learnCount" role="status"></span>
+            <button type="button" class="btn btn-sm" id="forgetBtn" title="Delete what VinylSpin learned about this album">Forget</button>
+            <button type="button" class="btn btn-sm btn-help" id="learnHelp" data-guide="deep" aria-haspopup="dialog" aria-label="Tutorial" title="Tutorial: how learning works">?</button>
+          </div>
+          <div class="learn-bar" aria-hidden="true"><span id="learnFill"></span></div>
+        </section>
+        <section class="playing">
+          <h2 class="playing-label" id="mediumLabel">What are you playing?</h2>
+          <div class="medium" id="medium" role="radiogroup" aria-labelledby="mediumLabel" title="Used for the Discord label and to match the right copy in your collection."></div>
+        </section>
       </aside>
 
       <div class="info-col">
         <section class="card" aria-label="Now spinning">
           <div class="card-head caps">
             <span class="head-text" id="nowHead">Now Spinning</span>
+            <span class="lock-badge" id="lockBadge" hidden>
+              <svg viewBox="0 0 12 14" aria-hidden="true"><path d="M3 6V4a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="1" y="6" width="10" height="7.500" rx="1.500" fill="currentColor"/></svg>
+              Locked
+              <button type="button" class="btn btn-sm" id="unlockBtn" title="Go back to automatic detection">Unlock</button>
+            </span>
             <span class="side-badge" id="sideBadge" role="status" aria-live="polite" title="Side or disc playing now (detected automatically)" hidden></span>
           </div>
           <div class="off-card" id="offCard" role="alert" hidden>
@@ -95,6 +110,7 @@
             <h1 class="now-title" id="nowTitle">Nothing detected yet</h1>
             <div class="now-album" id="nowAlbum"></div>
             <div class="now-sub tnum" id="nowSub"></div>
+            <div class="mini-line tnum" id="miniLine"></div>
             <div class="pills" aria-label="Service status">
               <span class="pill" id="pillLastfm">Last.fm: Idle</span>
               <span class="pill" id="pillLb">ListenBrainz: Idle</span>
@@ -105,13 +121,24 @@
 
         <section class="card tracklist-card" aria-label="Tracklist by side or disc">
           <div class="card-head caps">
-            <span class="head-text">Tracklist</span>
+            <span class="head-text" id="listHead">Tracklist</span>
             <span class="side-follow">
               <span class="side-chip" id="sideChip" aria-live="polite">Waiting for a detection</span>
               <button type="button" class="btn btn-sm btn-follow" id="btnFollow" hidden>Back to Side A</button>
             </span>
           </div>
           <div class="tracklist-body">
+            <!-- Start screen, shown instead of the empty tracklist. app.js puts a copy of the tutorial in #teachGuide. -->
+            <section class="teach" id="teach" aria-label="Tutorial" hidden>
+              <div class="teach-box">
+                <button type="button" class="link-btn" id="teachHide" title="Do not show this on the start screen">Hide</button>
+                <div id="teachGuide"></div>
+                <div class="teach-small">
+                  <h2>Just press Start and play your music.</h2>
+                  <button type="button" class="btn" id="teachOpen" aria-haspopup="dialog"><svg class="cat-face" viewBox="0 0 48 44" aria-hidden="true"><use href="#catFace"/></svg> Open the tutorial</button>
+                </div>
+              </div>
+            </section>
             <div class="tabs" id="tabs" data-empty="No tracklist yet" role="tablist" aria-label="Side or disc (follows the playing track automatically)"></div>
             <div class="track-well" id="trackPanel" role="tabpanel">
               <div class="track-scroll" id="trackScroll">
@@ -173,7 +200,7 @@
       <button type="button" class="btn btn-sm" id="pickClose" aria-label="Close dialog">&times;</button>
     </div>
     <div class="modal-body">
-      <p class="modal-note">Lock to a release you own. Heard tracks from other releases are ignored until you unlock.</p>
+      <p class="modal-note">Lock to a release you own. Heard tracks from other releases are ignored until you unlock. VinylSpin can also learn the album while it plays. <button type="button" class="link-btn" id="pickLearn" data-guide="deep" aria-haspopup="dialog">Open the Tutorial</button></p>
       <input class="input" id="pickSearch" type="search" placeholder="Search artist or title" aria-label="Search your collection" autocomplete="off">
       <div class="modal-list" id="pickResults" role="listbox" aria-label="Collection results"></div>
       <div class="pick-detail" id="pickDetail" hidden>
@@ -200,7 +227,17 @@
       <button type="button" class="btn btn-sm" id="settingsClose" aria-label="Close dialog">&times;</button>
     </div>
     <form class="modal-body" id="settingsForm" method="dialog" autocomplete="off">
-      <p class="modal-note" id="settingsNote">Service connections. Saved keys are never shown; leave a secret blank to keep it.</p>
+      <p class="modal-note" id="settingsNote">Saved keys are never shown; leave a secret blank to keep it.</p>
+      <fieldset class="field-group">
+        <legend>Appearance</legend>
+        <label class="field" for="setSkin"><span>Skin (colors)</span>
+          <select id="setSkin" class="select">
+            <option value="midnight-cobalt">Midnight Cobalt</option>
+            <option value="classic-slate">Classic Slate</option>
+            <option value="dark-olive">Dark Olive</option>
+          </select>
+        </label>
+      </fieldset>
       <fieldset class="field-group">
         <legend>Last.fm</legend>
         <label class="field" for="setLfmUser"><span>Last.fm username</span><input class="input" id="setLfmUser" type="text" spellcheck="false"></label>
@@ -237,6 +274,15 @@
         <label class="field" for="setPoll"><span>Listen interval (sec)</span><input class="input" id="setPoll" type="text" inputmode="numeric"></label>
         <label class="field" for="setCooldown"><span>Cooldown guard (sec)</span><input class="input" id="setCooldown" type="text" inputmode="numeric"></label>
       </fieldset>
+      <fieldset class="field-group">
+        <legend>Album Learning</legend>
+        <div class="field"><span>Fingerprint folder</span><output class="folder-path" id="printsFolder"></output></div>
+        <div class="link-row">
+          <button type="button" class="btn" id="btnPrintsChoose">Choose Folder&hellip;</button>
+          <button type="button" class="btn" id="btnPrintsDefault">Use Default</button>
+        </div>
+        <p class="modal-note" id="printsNote"></p>
+      </fieldset>
       <p class="modal-note is-error" id="settingsError" role="alert" hidden></p>
       <div class="modal-actions">
         <button type="button" class="btn" id="btnOpenDataFolder">Open Data Folder</button>
@@ -245,6 +291,124 @@
         <button type="submit" class="btn btn-go" id="settingsSave">Save Settings</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Tutorial. The scenes are pictures of the steps; the text says it all. -->
+  <dialog class="modal modal-wide" id="learnDlg" aria-labelledby="learnTitle">
+    <div class="card-head caps">
+      <span id="learnTitle">Tutorial</span>
+      <button type="button" class="btn btn-sm" id="learnClose" aria-label="Close dialog">&times;</button>
+    </div>
+    <div class="modal-body guide">
+      <div class="guide-body">
+        <div class="tabs guide-tabs" role="tablist" aria-label="Tutorial">
+          <button type="button" class="tab" role="tab" data-tab="quick">Quick Start</button>
+          <button type="button" class="tab" role="tab" data-tab="deep">Deep Cuts</button>
+        </div>
+        <div class="guide-panels">
+          <section class="guide-panel" role="tabpanel" data-panel="quick" aria-label="Quick Start">
+            <h2>Just press Start. That's all.</h2>
+            <p class="modal-note">VinylSpin finds the album and scrobbles every track.</p>
+            <div class="guide-main">
+              <ol class="guide-steps">
+                <li><button type="button" data-step="1"><strong>Put on a record, CD, or tape</strong><span>Choose Vinyl, CD, or Cassette on the left.</span></button></li>
+                <li><button type="button" data-step="2"><strong>Press Start</strong><span>VinylSpin listens and recognizes each track by itself.</span></button></li>
+                <li><button type="button" data-step="3"><strong>Enjoy the music</strong><span>The tracklist follows along, and every track is scrobbled. If an album is not in your Discogs collection, VinylSpin asks first.</span></button></li>
+              </ol>
+              <div class="guide-stage" data-step="1" aria-hidden="true">
+                <div class="scene scene-media">
+                  <div class="sc-title">What are you playing?</div>
+                  <div class="sc-pick"><svg viewBox="0 0 48 48" data-icon="vinyl"></svg>Vinyl</div>
+                  <div class="sc-pick sc-chosen"><svg viewBox="0 0 48 48" data-icon="cd"></svg>CD<svg class="paw" viewBox="0 0 40 40"><use href="#pawShape"/></svg></div>
+                  <div class="sc-pick"><svg viewBox="0 0 48 48" data-icon="cassette"></svg>Cassette</div>
+                </div>
+                <div class="scene scene-start">
+                  <div class="sc-at"><div class="sc-btn sc-start">&#9654; Start Listening</div><svg class="paw" viewBox="0 0 40 40"><use href="#pawShape"/></svg></div>
+                  <div class="sc-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+                  <div class="sc-live"><i></i>Listening</div>
+                </div>
+                <div class="scene scene-enjoy">
+                  <svg class="cat" viewBox="0 0 200 150"></svg>
+                  <div class="sc-row"><i>1.</i>Intro: Can Opener<em>Scrobbled &#10003;</em></div>
+                  <div class="sc-row"><i>2.</i>3 AM Zoomies<em>Scrobbled &#10003;</em></div>
+                  <div class="sc-row sc-first"><i>3.</i>Knock It Off the Table<em>&#9834;</em></div>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="guide-panel" role="tabpanel" data-panel="deep" aria-label="Deep Cuts">
+            <h2>For when VinylSpin needs a hand</h2>
+            <p class="modal-note">Most music does not need this. It is for bootlegs, live recordings, DJ mixes, and rare CDs that Shazam does not know.</p>
+            <div class="guide-main">
+              <ol class="guide-steps">
+                <li><button type="button" data-step="1"><strong>Lock the album</strong><span>Click Pick at the top, choose the album, then Lock to this release. It must be in your Discogs collection. To scrobble an exact release, such as a single, this step is all you need.</span></button></li>
+                <li><button type="button" data-step="2"><strong>Double-click track 1 as it starts</strong><span>Press Start and play the album. The double-click tells VinylSpin exactly where the album is.</span></button></li>
+                <li><button type="button" data-step="3"><strong>Let it play</strong><span>Each track heard from start to finish is learned, and the counter goes up. A paused or skipped track is not learned.</span></button></li>
+                <li><button type="button" data-step="4"><strong>Next time, just press Start</strong><span>VinylSpin recognizes the album from any learned track, without a lock or a click. It listens twice to be sure.</span></button></li>
+              </ol>
+              <div class="guide-stage" data-step="1" aria-hidden="true">
+                <div class="scene scene-1">
+                  <div class="sc-title">Pick from Collection</div>
+                  <div class="sc-search"><span class="sc-typed">nine lives</span></div>
+                  <div class="sc-result"><img src="demo-cover.svg" alt=""><span><b>DJ Meowgaphone</b><br>Nine Lives</span></div>
+                  <div class="sc-btn sc-lock">Lock to this release</div>
+                  <svg class="paw" viewBox="0 0 40 40"><use href="#pawShape"/></svg>
+                </div>
+                <div class="scene scene-2">
+                  <div class="sc-title">Tracklist</div>
+                  <div class="sc-row sc-first"><i>1.</i>Intro: Can Opener<em>Now Spinning</em></div>
+                  <div class="sc-row"><i>2.</i>3 AM Zoomies</div>
+                  <div class="sc-row"><i>3.</i>Knock It Off the Table</div>
+                  <div class="sc-row"><i>4.</i>Red Dot</div>
+                  <svg class="paw" viewBox="0 0 40 40"><use href="#pawShape"/></svg>
+                </div>
+                <div class="scene scene-3">
+                  <div class="sc-title">Learning</div>
+                  <div class="sc-row"><i>1.</i>Intro: Can Opener<em>&#10003;</em></div>
+                  <div class="sc-row"><i>2.</i>3 AM Zoomies<em>&#10003;</em></div>
+                  <div class="sc-row"><i>3.</i>Knock It Off the Table<em>&#10003;</em></div>
+                  <div class="sc-row"><i>4.</i>Red Dot<em>&#10003;</em></div>
+                  <div class="sc-count"><span>Learned</span><span class="sc-num"><span>1<br>2<br>3<br>4</span></span><span>of 9</span></div>
+                  <div class="learn-bar"><span></span></div>
+                </div>
+                <div class="scene scene-4">
+                  <svg class="cat" viewBox="0 0 200 150">
+                    <g class="notes"><path d="M22 60v-22l16-4v22"/><circle cx="18" cy="60" r="5"/><circle cx="34" cy="56" r="5"/></g>
+                    <g class="notes late"><path d="M178 46V24"/><circle cx="174" cy="46" r="5"/></g>
+                    <g class="ear ear-l"><path d="M62 62 58 18 92 42Z"/><path class="in" d="M67 52 65 30 82 42Z"/></g>
+                    <g class="ear ear-r"><path d="M138 62 142 18 108 42Z"/><path class="in" d="M133 52 135 30 118 42Z"/></g>
+                    <ellipse class="head" cx="100" cy="86" rx="50" ry="44"/>
+                    <path class="stripe" d="M100 44v14M88 46l3 12M112 46l-3 12"/>
+                    <path class="band" d="M48 84C44 22 156 22 152 84"/>
+                    <rect class="cup" x="38" y="72" width="18" height="34" rx="8"/><rect class="cup" x="144" y="72" width="18" height="34" rx="8"/>
+                    <g class="eyes"><ellipse cx="80" cy="84" rx="7" ry="9"/><ellipse cx="120" cy="84" rx="7" ry="9"/></g>
+                    <path class="nose" d="M95 98h10l-5 6Z"/>
+                    <path class="mouth" d="M100 104c-2 8-12 8-14 2M100 104c2 8 12 8 14 2M66 98 40 94M66 104 42 108M134 98l26-4M134 104l24 4"/>
+                  </svg>
+                  <div class="sc-found"><b>Nine Lives</b> recognized<br><span>track 5, If I Fits</span></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+      <details class="guide-help" data-panel="deep">
+        <summary>If something goes wrong</summary>
+        <dl>
+          <dt>Some tracks are missing</dt><dd>Lock the album and play those tracks again. Double-click the first one as it starts.</dd>
+          <dt>15 seconds of silence or more</dt><dd>Double-click the next track as it starts, and learning goes on from there.</dd>
+          <dt>Discogs has no track lengths</dt><dd>Double-click every track as it starts. This is needed only the first time.</dd>
+          <dt>It learned the wrong thing</dt><dd>Lock the album and click Forget under the album art, then play it again.</dd>
+          <dt>Vinyl and cassette</dt><dd>These work too, as long as the speed is within about 1.2% of the first time.</dd>
+          <dt>Your privacy</dt><dd>Only fingerprints are saved, never audio. You can choose the folder in Settings.</dd>
+        </dl>
+      </details>
+      <div class="modal-actions">
+        <label class="check"><input type="checkbox" id="guideShow"> Show this on the start screen</label>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-go" id="learnDone">Got it</button>
+      </div>
+    </div>
   </dialog>
 
   <script src="app.js"></script>

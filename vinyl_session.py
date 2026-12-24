@@ -157,6 +157,11 @@ class SessionState:
         with self._lock:
             self._commit(track_key, artist, release_id, "manual")
 
+    def forget_track(self) -> None:
+        """The confirmed track was not heard long enough to count: hearing it again starts it anew."""
+        with self._lock:
+            self.last_track_key = ""
+
     def set_hard_lock(self, release_id: int | str, track_key: str = "", artist: str = "") -> None:
         """Picker lock: stay on ``release_id``; candidates from any other release are refused."""
         with self._lock:

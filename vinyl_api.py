@@ -23,7 +23,7 @@ from vinyl_engine import VinylEngine
 ALLOWED_HOSTS = {"www.discogs.com", "discogs.com", "www.last.fm", "listenbrainz.org", "buymeacoffee.com"}
 LOG_RING = 200
 INT_KEYS = ("RECORD_SECONDS", "LISTEN_INTERVAL_SEC", "SCROBBLE_COOLDOWN_SEC")
-PLAIN_KEYS = ("DISCOGS_USERNAME", "LASTFM_API_KEY", "LASTFM_USERNAME", "DISCORD_APP_ID") + INT_KEYS
+PLAIN_KEYS = ("DISCOGS_USERNAME", "LASTFM_API_KEY", "LASTFM_USERNAME", "DISCORD_APP_ID", "UI_SKIN") + INT_KEYS
 SECRET_KEYS = ("DISCOGS_TOKEN", "LISTENBRAINZ_TOKEN", "LASTFM_API_SECRET", "LASTFM_SESSION_KEY")
 
 
@@ -116,6 +116,8 @@ class VinylApi:
             "missing_count": len(vg.load_missing_records()),
             "log": log_ring,
             "coffee_url": vg.COFFEE_URL,
+            "skin": vg.UI_SKIN,
+            "show_guide": vg.SHOW_GUIDE,
         }
 
     # ---- audio / listening ----------------------------------------------------------------------
@@ -172,6 +174,22 @@ class VinylApi:
     def unlock_release(self) -> dict:
         return self._engine.unlock()
 
+    def forget_album(self, release_id) -> dict:
+        return self._engine.forget_album(release_id)
+
+    def choose_prints_folder(self) -> dict:
+        """Ask for a folder with the Windows dialog. Nothing changes until the settings are saved."""
+        import webview  # Only needed here, and the tests run without it.
+
+        try:
+            info = self._engine.prints_info()
+            picked = self._window.create_file_dialog(
+                webview.FileDialog.FOLDER, directory=info["folder"] if info["available"] else ""
+            )
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"Could not open the folder window: {e}"}
+        return {"ok": True, "folder": str(picked[0]) if picked else ""}
+
     # ---- links ----------------------------------------------------------------------------------
     def open_url(self, url) -> dict:
         url = str(url or "")
@@ -220,6 +238,12 @@ class VinylApi:
         return self.open_url(f"https://www.discogs.com/search/?q={q}&type=release")
 
     # ---- Settings -------------------------------------------------------------------------------
+    def set_show_guide(self, on) -> dict:
+        """Show or hide the tutorial on the main screen. Kept here because the page's own storage ends with the app."""
+        set_key(str(vg.ENV_PATH), "SHOW_GUIDE", "1" if on else "0")
+        vg.SHOW_GUIDE = bool(on)
+        return {"ok": True}
+
     def get_settings(self) -> dict:
         """Plain values for non-secret fields; secrets are never sent, only whether they are set."""
         values = {
@@ -237,7 +261,7 @@ class VinylApi:
             "LASTFM_API_SECRET": bool(vg.LASTFM_API_SECRET),
             "LASTFM_SESSION_KEY": bool(vg.LASTFM_SESSION_KEY),
         }
-        return {"values": values, "secrets": secrets}
+        return {"values": values, "secrets": secrets, "prints": self._engine.prints_info()}
 
     def save_settings(self, payload) -> dict:
         payload = payload if isinstance(payload, dict) else {}
@@ -248,6 +272,10 @@ class VinylApi:
         error = validate_settings(values)
         if error:
             return {"ok": False, "error": error}
+        if "prints_folder" in payload:  # First, because it is the only part that can still fail.
+            moved = self._engine.set_prints_folder(payload["prints_folder"])
+            if not moved["ok"]:
+                return moved
         for key, val in values.items():
             set_key(str(vg.ENV_PATH), key, val)
         for key, val in secrets.items():

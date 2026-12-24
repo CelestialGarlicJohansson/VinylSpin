@@ -10,7 +10,7 @@
 (function () {
   'use strict';
 
-  var SKINS = { 'midnight-cobalt': 'Midnight Cobalt', 'classic-slate': 'Classic Slate', 'dark-olive': 'Dark Olive' };
+  var SKINS = ['midnight-cobalt', 'classic-slate', 'dark-olive'];   // the first is the default
   var PEEK_MS = 20000;
   var BARS = 150;
   var FLAT_DB = -120;
@@ -19,6 +19,13 @@
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#0b0b0b"/>' +
     '<circle cx="50" cy="50" r="42" fill="#151515" stroke="#2a2a2a"/><circle cx="50" cy="50" r="30" fill="none" stroke="#222"/>' +
     '<circle cx="50" cy="50" r="14" fill="#3a4a6b"/><circle cx="50" cy="50" r="2.5" fill="#0b0b0b"/></svg>');
+
+  // Picker icons by format key. A format without one just shows its label. Parts marked "turns" spin while listening.
+  var MEDIUM_ICONS = {
+    vinyl: '<g class="turns"><circle cx="24" cy="24" r="21" class="fill"/><circle cx="24" cy="24" r="21"/><path d="M24 9a15 15 0 0 1 15 15M24 39A15 15 0 0 1 9 24M24 14a10 10 0 0 1 10 10M24 34a10 10 0 0 1-10-10"/><circle cx="24" cy="24" r="6" class="solid"/></g>',
+    cd: '<g class="turns"><circle cx="24" cy="24" r="21"/><path d="m27.5 17.5 7-12.500a21 21 0 0 1 8 8L30.5 20.500ZM20.5 30.500l-7 12.500a21 21 0 0 1-8-8L17.5 27.500Z" class="fill"/><circle cx="24" cy="24" r="7.5"/><circle cx="24" cy="24" r="2.5"/></g>',
+    cassette: '<rect x="3" y="9" width="42" height="30" rx="4" class="fill"/><rect x="3" y="9" width="42" height="30" rx="4"/><path d="m12 39 3-7h18l3 7M10 15h28"/><g class="turns"><circle cx="16" cy="24" r="4.5"/><path d="M16 19.500v9"/></g><g class="turns"><circle cx="32" cy="24" r="4.5"/><path d="M32 19.500v9"/></g><path d="M22 24h4"/>'
+  };
 
   /* ---------- Helpers ---------- */
   function $(id) { return document.getElementById(id); }
@@ -45,7 +52,9 @@
     level: FLAT_DB,
     media: [],             // [{key, label}] formats the backend knows
     medium: '',            // key of the format being played
+    learned: null,         // {release_id, title, learned, total, available} of the last locked album; outlives the lock
     syncing: false,
+    showGuide: false,      // tutorial on the main screen while there is nothing to show; the backend remembers it
     coffeeUrl: '',
     unmatched: null,       // heard but not confirmed, shown while nothing else is playing
     looking: false,        // a tracklist is being looked up on Discogs
@@ -277,11 +286,16 @@
     if (state.follow) { state.follow.at = Date.now(); }
     updateSideUI();
   }
+  // "End of the album" is about the previous album once something else plays.
+  function dropEnded() {
+    if (state.follow && state.follow.state === 'ended') { state.follow = null; }
+  }
   function followText() {
     var f = state.follow;
     if (!f || (!listening() && f.state !== 'ended')) { return ''; }
     if (f.state === 'ended' && f.last) { return 'End of the album'; }
     if (f.state === 'ended') { return 'End of ' + f.side + ' \u00B7 double-click the next track as it starts'; }
+    if (f.remaining === null) { return (f.state === 'paused' ? 'Paused' : f.last ? 'Last track' : 'Double-click the next track as it starts'); }
     var left = Math.max(0, Math.round(f.remaining - (f.state === 'paused' ? 0 : (Date.now() - f.at) / 1000)));
     var time = Math.floor(left / 60) + ':' + ('0' + left % 60).slice(-2);
     if (f.state === 'paused') { return 'Paused \u00B7 ' + time + ' left'; }
@@ -291,6 +305,20 @@
     var text = state.peek ? '' : followText();
     $('sideChip').setAttribute('aria-live', text ? 'off' : 'polite');   // Do not read a countdown aloud.
     if (text) { $('sideChip').textContent = text; }
+    $('miniLine').textContent = miniText();
+  }
+  // Very low windows have no tracklist. This line stands in for it (styles.css shows it only there).
+  function miniText() {
+    var t = tracks()[state.cur];
+    var next = t && tracks()[state.cur + 1];
+    var follow = followText();
+    if (state.unmatched) { return ''; }
+    if (/double-click/i.test(follow)) { return follow + '. Make the window taller to see the tracks.'; }
+    if (follow) { return follow; }
+    if (state.locked && listening() && !t) { return 'Not found yet? Make the window taller and double-click the track that is playing.'; }
+    if (next) { return 'Next' + (next.side !== t.side ? ' on ' + next.side : '') + ': ' + next.pos + '. ' + next.title; }
+    if (t) { return 'Last track'; }
+    return state.now || state.off ? '' : listening() ? 'Play your music. VinylSpin finds it by itself.' : 'Press Start and play your music.';
   }
 
   function updateSideUI() {
@@ -308,6 +336,7 @@
       : 'Now on ' + now + ' \u00B7 auto-follow';
     chip.classList.toggle('is-peek', state.peek);
     tickFollow();
+    renderTeach();
     var back = $('btnFollow');
     back.hidden = !state.peek;
     back.textContent = 'Back to ' + now;
@@ -371,7 +400,7 @@
       return;
     }
     if (!n) {
-      var waiting = state.locked && state.locked.waiting;
+      var waiting = state.locked;   // the lock badge has no album name, so it is always shown here
       $('nowHead').textContent = 'Now Spinning';
       $('nowTitle').textContent = waiting ? 'Waiting for a track' : 'Nothing detected yet';
       $('nowAlbum').textContent = waiting ? state.locked.artist + ' \u2014 ' + state.locked.title : '';
@@ -393,7 +422,7 @@
     link.dataset.url = n.discogs_url || '';
     $('discogsText').textContent = (n.closest_match ? 'Closest match on Discogs (#' : 'View release on Discogs (#') + n.release_id + ')';
     $('metaFormat').textContent = n.format || '\u2014';
-    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', local_fp: 'Local fingerprint', manual: 'Manual match', follow: 'Following the album' }[n.source] || n.source || '\u2014');
+    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', learned: 'Learned album', manual: 'Manual match', follow: 'Following the album' }[n.source] || n.source || '\u2014');
     setArt(n.art_url);   // skins never touch the art
     document.title = (listening() ? '\u25CF ' : '') + n.track + ' \u2014 VinylSpin';
     updateSideUI();
@@ -412,6 +441,9 @@
       b.setAttribute('aria-checked', String(on));
       b.tabIndex = on ? 0 : -1;
       b.addEventListener('click', function () { pickMedium(m.key); });
+      if (MEDIUM_ICONS[m.key]) {
+        b.insertAdjacentHTML('afterbegin', '<svg viewBox="0 0 48 48" aria-hidden="true">' + MEDIUM_ICONS[m.key] + '</svg>');
+      }
       box.appendChild(b);
     });
   }
@@ -427,6 +459,8 @@
   function renderOff(prompt) {
     state.off = prompt || null;
     $('offCard').hidden = !state.off;
+    tickFollow();
+    renderTeach();
     if (!state.off) { return; }
     var p = state.off;
     var name = p.artist + ' \u2014 ' + p.track + (p.album ? ' (' + p.album + ')' : '');
@@ -460,6 +494,8 @@
     $('btnStopListen').disabled = !on;
     $('btnSample').disabled = !on;
     $('listenPill').classList.toggle('is-idle', !on);
+    $('medium').classList.toggle('is-live', on);
+    renderPrintsFolder();
     $('listenText').textContent = status === 'listening' ? 'Listening' : status === 'stopping' ? 'Stopping' : 'Idle';
     $('sigState').textContent = on ? 'Active' : 'Idle';
     $('sigState').className = on ? 'ok' : 'warn';
@@ -473,9 +509,10 @@
     var changedRecord = (tl ? tl.release_id : null) !== (state.tl ? state.tl.release_id : null);
     state.tl = tl;
     if (!tl) { state.cur = -1; state.side = ''; state.scrobbled = {}; }
-    if (changedRecord) { state.scrobbled = {}; clearPeek(); }
+    if (changedRecord) { state.scrobbled = {}; clearPeek(); dropEnded(); }
     if (tl && sides().indexOf(state.side) < 0) { state.side = sides()[0] || ''; }
     renderTracks();
+    renderLearned();
     if (changedRecord) { showCurrentRow(); }
   }
 
@@ -484,6 +521,7 @@
     var prevSide = activeSide();
     var prevCur = state.cur;
     var prevView = state.side;
+    dropEnded();
     state.now = n;
     state.cur = n && n.track_index >= 0 ? n.track_index : -1;
     state.sel = null;
@@ -502,18 +540,13 @@
   }
 
   function applySync(s) {
-    var btn = $('btnSync');
-    var line = $('syncLine');
     state.syncing = !!s.running;
-    btn.disabled = state.syncing;
-    btn.textContent = state.syncing ? 'Syncing\u2026' : 'Sync Discogs';
-    if (state.syncing) {
-      line.hidden = false;
-      line.textContent = (s.total ? s.current + '/' + s.total + ' \u00B7 ' : '') + (s.label || 'Syncing');
-    } else {
-      line.hidden = true;
-      if (s.count != null) { logLine('ok', '[Discogs] ' + (s.username || 'Collection') + ': ' + s.count + ' releases'); }
-    }
+    $('btnSync').disabled = state.syncing;
+    $('btnSync').title = state.syncing && s.label || 'Sync Discogs';
+    $('syncIdle').hidden = state.syncing;
+    $('syncBusy').hidden = !state.syncing;
+    $('syncCount').textContent = s.total ? s.current + '/' + s.total : '\u2026';
+    if (!state.syncing && s.count != null) { logLine('ok', '[Discogs] ' + (s.username || 'Collection') + ': ' + s.count + ' releases'); }
   }
 
   function onEvent(msg) {
@@ -540,8 +573,9 @@
         break;
       case 'follow': applyFollow(d); break;
       case 'sync': applySync(d); break;
-      case 'locked': state.locked = d; renderLock(); break;
+      case 'locked': state.locked = state.learned = d; renderLock(); break;
       // A confirmed track (now event) replaces the waiting text via updateNow().
+      case 'learned': applyLearned(d); break;
       case 'unlocked': state.locked = null; renderLock(); break;
       default: break;
     }
@@ -659,13 +693,9 @@
   }
 
   /* ---------- Skins ---------- */
-  function setSkin(name, silent) {
-    if (!SKINS[name]) { name = 'midnight-cobalt'; }
-    document.documentElement.setAttribute('data-skin', name);
-    $('skinSelect').value = name;
-    try { localStorage.setItem('vinylspin.skin', name); } catch (e) { /* storage may be blocked */ }
+  function setSkin(name) {
+    document.documentElement.dataset.skin = SKINS.indexOf(name) < 0 ? SKINS[0] : name;
     readColors();   // skins recolor the UI only; album art is never touched
-    if (!silent) { logLine('ok', 'Skin changed to ' + SKINS[name]); }
   }
 
   /* ---------- Missing from Collection modal ---------- */
@@ -740,8 +770,29 @@
   function renderLock() {
     var on = !!state.locked;
     $('lockBadge').hidden = !on;
-    if (on) { $('lockText').textContent = 'Locked: ' + state.locked.artist + ' \u2014 ' + state.locked.title; }
+    if (on) { $('lockBadge').title = 'Locked to ' + state.locked.artist + ' \u2014 ' + state.locked.title + '. Other releases are ignored.'; }
+    renderLearned();
     updateNow();
+  }
+  // The last track is saved just after the lock ended with the album, so this does not depend on the lock.
+  function renderLearned() {
+    var l = state.learned;
+    var on = !!(l && l.total && state.tl && state.tl.release_id === l.release_id);
+    $('learnBox').hidden = !on;
+    if (!on) { return; }
+    var missing = l.available === false;
+    $('learnCount').textContent = missing ? 'Fingerprint folder not found' : 'Learned ' + l.learned + ' of ' + l.total;
+    $('learnFill').style.width = (missing ? 0 : 100 * l.learned / l.total) + '%';
+    $('learnBox').classList.toggle('is-done', !missing && l.learned === l.total);
+    $('forgetBtn').hidden = missing || !l.learned;
+  }
+  function applyLearned(d) {
+    var l = state.learned;
+    if (!l || l.release_id !== d.release_id) { return; }
+    l.learned = d.learned;
+    l.total = d.total;
+    l.available = d.available;
+    renderLearned();
   }
 
   function pickSearch() {
@@ -820,6 +871,12 @@
     call('unlock_release').then(function (res) { report(res, 'Unlocked: automatic detection is back on'); });
   }
 
+  function forgetAlbum() {
+    var l = state.learned;
+    if (!l || !window.confirm('Forget the ' + l.learned + ' learned track(s) of \u201C' + l.title + '\u201D? VinylSpin learns them again when you play the album.')) { return; }
+    call('forget_album', l.release_id).then(function (res) { report(res, 'Forgot the learned tracks'); });
+  }
+
   function openPicker() {
     pick.selected = null;
     pick.detail = null;
@@ -831,10 +888,116 @@
     $('pickSearch').focus();
   }
 
+  /* ---------- Tutorial ----------
+     Written once, in the dialog. The start screen shows a copy of it while there is no tracklist.
+     Two tabs: Quick Start is all most people need, Deep Cuts is about locking and learning. */
+  var GUIDE_STEP_MS = 8000;
+  var dialogGuide = null;
+  var mainGuide = null;
+  var guideOpener = null;
+  function makeGuide(root) {
+    var g = { root: root, tabs: root.querySelectorAll('.guide-tabs .tab'), tab: 'quick', step: 1, timer: null };
+    g.tabs.forEach(function (t, i) {
+      t.addEventListener('click', function () { playGuide(g, t.dataset.tab); });
+      t.addEventListener('keydown', function (e) {
+        var to = g.tabs[e.key === 'ArrowRight' ? i + 1 : e.key === 'ArrowLeft' ? i - 1 : -1];
+        if (to) { playGuide(g, to.dataset.tab); to.focus(); }
+      });
+    });
+    root.querySelectorAll('.guide-steps button').forEach(function (b) {
+      b.addEventListener('click', function () { stopGuide(g); showGuideStep(g, Number(b.dataset.step)); });
+    });
+    return g;
+  }
+  function guideSteps(g) { return g.root.querySelectorAll('[data-panel="' + g.tab + '"] .guide-steps button'); }
+  function showGuideStep(g, n) {
+    g.step = n;
+    g.root.querySelector('[data-panel="' + g.tab + '"] .guide-stage').dataset.step = String(n);
+    guideSteps(g).forEach(function (b) {
+      if (Number(b.dataset.step) === n) { b.setAttribute('aria-current', 'step'); } else { b.removeAttribute('aria-current'); }
+    });
+  }
+  function stopGuide(g) { clearInterval(g.timer); g.timer = null; }
+  // From the first step of a tab. Tabs never change by themselves.
+  function playGuide(g, tab) {
+    stopGuide(g);
+    g.tab = tab;
+    g.tabs.forEach(function (t) {
+      var on = t.dataset.tab === tab;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+    });
+    // Both tabs keep their place, so the window does not change its size.
+    g.root.querySelectorAll('[data-panel]').forEach(function (p) { p.classList.toggle('is-off', p.dataset.panel !== tab); });
+    showGuideStep(g, 1);
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      g.timer = setInterval(function () { showGuideStep(g, g.step % guideSteps(g).length + 1); }, GUIDE_STEP_MS);
+    }
+  }
+  function openGuide(e) {
+    guideOpener = e.currentTarget;
+    stopGuide(mainGuide);
+    $('guideShow').checked = state.showGuide;
+    showModal('learnDlg');
+    playGuide(dialogGuide, guideOpener.dataset.guide || 'quick');
+  }
+  function closeGuide() { hideModal('learnDlg'); }
+  function guideClosed() {
+    stopGuide(dialogGuide);
+    if (!$('teach').hidden) { playGuide(mainGuide, mainGuide.tab); }
+    if (guideOpener) { guideOpener.focus(); }
+  }
+  function renderTeach() {
+    var on = state.showGuide && !state.tl && !state.now && !state.unmatched && !state.off && !state.looking;
+    if (on === !$('teach').hidden) { return; }
+    $('teach').hidden = !on;
+    $('tabs').hidden = $('trackPanel').hidden = on;
+    $('listHead').textContent = on ? 'Welcome' : 'Tracklist';
+    if (!on) { stopGuide(mainGuide); } else if (!$('learnDlg').open) { playGuide(mainGuide, 'quick'); }
+  }
+  // Fills in the drawings that exist already, then copies the tutorial to the start screen.
+  function buildGuides() {
+    var body = $('learnDlg').querySelector('.guide-body');
+    body.querySelectorAll('[data-icon]').forEach(function (n) { n.innerHTML = MEDIUM_ICONS[n.dataset.icon]; });
+    body.querySelector('.scene-enjoy .cat').innerHTML = body.querySelector('.scene-4 .cat').innerHTML;
+    $('teachGuide').appendChild(body.cloneNode(true));
+    dialogGuide = makeGuide($('learnDlg'));
+    mainGuide = makeGuide($('teach'));
+  }
+  function setShowGuide(on) {
+    state.showGuide = on;
+    renderTeach();
+    call('set_show_guide', on).then(report);
+  }
+
   /* ---------- Settings modal ---------- */
+  // prints: where the learned albums are, as {folder, default_folder, picked, available}. chosen: not saved yet;
+  // '' is the default folder, null means unchanged.
+  var prints = null;
+  var printsChosen = null;
+  function renderPrintsFolder() {
+    if (!prints) { return; }
+    var busy = state.status !== 'idle';
+    var isDefault = printsChosen === null ? !prints.picked : !printsChosen;
+    var folder = printsChosen === null ? prints.folder : printsChosen || prints.default_folder;
+    $('printsFolder').textContent = $('printsFolder').title = folder;
+    $('btnPrintsChoose').disabled = busy;
+    $('btnPrintsDefault').disabled = busy || isDefault;
+    $('printsNote').textContent = busy ? 'Stop listening to change the folder.'
+      : printsChosen !== null ? 'Learned albums move to this folder when you save.'
+      : !prints.available ? 'This folder is not available right now. Connect the drive, or choose another folder.'
+      : 'Fingerprints of learned albums are kept here. Audio is never saved.';
+  }
+  function choosePrintsFolder() {
+    call('choose_prints_folder').then(function (res) {
+      if (res && res.ok === false) { settingsError(res.error); return; }
+      if (res && res.folder) { settingsError(''); printsChosen = res.folder; renderPrintsFolder(); }
+    });
+  }
+
   var SECRET_FIELDS = { setLfmSecret: 'LASTFM_API_SECRET', setLfmSession: 'LASTFM_SESSION_KEY', setLbToken: 'LISTENBRAINZ_TOKEN', setDiscogsToken: 'DISCOGS_TOKEN' };
   var PLAIN_FIELDS = {
-    setLfmUser: 'LASTFM_USERNAME', setLfmKey: 'LASTFM_API_KEY', setDiscogsUser: 'DISCOGS_USERNAME',
+    setSkin: 'UI_SKIN', setLfmUser: 'LASTFM_USERNAME', setLfmKey: 'LASTFM_API_KEY', setDiscogsUser: 'DISCOGS_USERNAME',
     setDiscordId: 'DISCORD_APP_ID', setSample: 'RECORD_SECONDS', setPoll: 'LISTEN_INTERVAL_SEC', setCooldown: 'SCROBBLE_COOLDOWN_SEC'
   };
 
@@ -844,6 +1007,7 @@
     n.hidden = !msg;
   }
 
+  var savedSkin = '';   // A skin shows as soon as it is chosen, and goes back unless it is saved.
   function openSettings() {
     settingsError('');
     $('btnFinishLfm').hidden = true;
@@ -855,6 +1019,10 @@
         $(id).value = '';
         $(id).placeholder = set ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (saved)' : '';
       });
+      savedSkin = $('setSkin').value = document.documentElement.dataset.skin;
+      prints = s.prints || null;
+      printsChosen = null;
+      renderPrintsFolder();
       showModal('settingsDlg');
       $('setLfmUser').focus();
     });
@@ -866,8 +1034,11 @@
     var payload = { values: {}, secrets: {} };
     Object.keys(PLAIN_FIELDS).forEach(function (id) { payload.values[PLAIN_FIELDS[id]] = $(id).value; });
     Object.keys(SECRET_FIELDS).forEach(function (id) { payload.secrets[SECRET_FIELDS[id]] = $(id).value; });
+    if (printsChosen !== null) { payload.prints_folder = printsChosen; }
+    $('settingsSave').disabled = true;   // Moving albums to a slow drive takes a moment.
     call('save_settings', payload).then(function (res) {
-      if (res && res.ok) { closeSettings(); } else { settingsError(res && res.error || 'Could not save settings'); }
+      $('settingsSave').disabled = false;
+      if (res && res.ok) { savedSkin = payload.values.UI_SKIN; closeSettings(); } else { settingsError(res && res.error || 'Could not save settings'); }
     });
   }
 
@@ -909,7 +1080,8 @@
     on('btnRefresh', 'click', function () { call('refresh_inputs').then(function (r) { if (r && r.items) { fillInputs(r); } }); });
     on('inputSelect', 'change', function (e) { call('select_input', e.target.value).then(report); });
     on('btnFollow', 'click', followNow);
-    on('skinSelect', 'change', function (e) { setSkin(e.target.value); });
+    on('setSkin', 'change', function (e) { setSkin(e.target.value); });
+    on('settingsDlg', 'close', function () { setSkin(savedSkin); });   // also after Esc
     // Opening the log or a question card shrinks the list: keep the playing track in view.
     new ResizeObserver(function () {
       if (state.cur >= 0 && !state.peek) { showCurrentRow(); }
@@ -953,7 +1125,21 @@
     on('offFind', 'click', function () { if (state.off) { call('search_discogs', state.off.artist, state.off.album || state.off.track).then(report); } });
 
     on('pickBtn', 'click', openPicker);
+    ['btnTutorial', 'learnHelp', 'pickLearn', 'teachOpen'].forEach(function (id) { on(id, 'click', openGuide); });
+    on('learnClose', 'click', closeGuide);
+    on('learnDone', 'click', closeGuide);
+    on('learnDlg', 'click', function (e) { if (e.target === e.currentTarget) { closeGuide(); } });
+    on('learnDlg', 'close', guideClosed);
+    on('guideShow', 'change', function (e) { setShowGuide(e.target.checked); });
+    on('teachHide', 'click', function () {
+      setShowGuide(false);
+      logLine('info', 'Tutorial hidden. Click Tutorial at the top to see it again.');
+      $('btnTutorial').focus();
+    });
+    on('btnPrintsChoose', 'click', choosePrintsFolder);
+    on('btnPrintsDefault', 'click', function () { printsChosen = prints.picked ? '' : null; renderPrintsFolder(); });
     on('unlockBtn', 'click', unlockRelease);
+    on('forgetBtn', 'click', forgetAlbum);
     on('pickSearch', 'input', function () { clearTimeout(pick.timer); pick.timer = setTimeout(pickSearch, 180); });
     on('pickLock', 'click', function () { lockRelease(null); });
     on('pickClose', 'click', function () { hideModal('pickDlg', 'pickBtn'); });
@@ -975,19 +1161,23 @@
 
     setInterval(tickFollow, 1000);
     window.addEventListener('resize', resizeCanvases);
+    // The tracklist was hidden (see the mini player in styles.css) and lost its place.
+    window.matchMedia('(max-height: 619px)').addEventListener('change', function (e) { if (!e.matches) { showCurrentRow(); } });
     if (typeof ResizeObserver === 'function') { new ResizeObserver(resizeCanvases).observe($('wave')); }
   }
 
   /* ---------- Startup ---------- */
   function hydrate(s) {
+    setSkin(s.skin);
+    state.showGuide = !!s.show_guide;
     fillInputs(s.inputs || {});
     applyServices(s.services);
     state.coffeeUrl = s.coffee_url || '';
     state.scrobbled = {};
-    state.locked = s.locked || null;
+    state.locked = state.learned = s.locked || null;
+    state.tl = s.tracklist || null;
     renderLock();
     applyFollow(s.follow);
-    state.tl = s.tracklist || null;
     state.now = s.now || null;
     state.cur = state.now && state.now.track_index >= 0 ? state.now.track_index : -1;
     state.side = activeSide();
@@ -1009,9 +1199,8 @@
   }
 
   function init() {
-    var saved = null;
-    try { saved = localStorage.getItem('vinylspin.skin'); } catch (e) { saved = null; }
-    setSkin(saved || 'midnight-cobalt', true);
+    setSkin();
+    buildGuides();
     bind();
     window.VinylBridge = { onEvent: onEvent };
     setStatus('idle');
@@ -1037,12 +1226,14 @@
       var status = 'idle';
       var level = FLAT_DB;
       var medium = 'vinyl';
+      var learned = 3;
+      function lockInfo() { return { release_id: 1, artist: tl.artist, title: tl.title, art_url: '', waiting: true, learned: learned, total: tl.tracks.length, available: true }; }
       var samples = 0;   // every second Sample Now shows the "not in Discogs" card
       setInterval(function () { level = status === 'listening' ? -30 + Math.random() * 14 : FLAT_DB; }, 80);
       function svc() { var on = status === 'listening'; return { lastfm: { on: true, text: 'Last.fm: Scrobbling' }, listenbrainz: { on: true, text: 'ListenBrainz: Scrobbling' }, discord: { on: on, text: on ? 'Discord RPC: Active' : 'Discord RPC: Idle' } }; }
       function ok() { return { ok: true }; }
       return {
-        ready: function () { return { inputs: { items: [{ id: '2', label: '[2] Line In (Behringer UCA202) (MME, 2ch)', group: 'Line-In' }, { id: '1', label: '[1] Microphone Array (MME, 2ch)', group: 'Microphone' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
+        ready: function () { return { inputs: { items: [{ id: '2', label: '[2] Line In (Behringer UCA202) (MME, 2ch)', group: 'Line-In' }, { id: '1', label: '[1] Microphone Array (MME, 2ch)', group: 'Microphone' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, skin: '', show_guide: true, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
         refresh_inputs: function () { return this.ready().inputs; },
         select_input: ok,
         set_medium: function (key) { medium = key; emit({ event: 'medium', data: { medium: key } }); return ok(); },
@@ -1060,13 +1251,16 @@
         manual_match: function (i) { emit({ event: 'now', data: { artist: tl.artist, track: tl.tracks[i].title, album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'manual', track_index: i, side: tl.tracks[i].side } }); emit({ event: 'scrobbled', data: { release_id: 1, track_index: i } }); return ok(); },
         sync_discogs: function () { emit({ event: 'sync', data: { running: true, current: 3, total: 10, label: 'Fetching tracklists' } }); setTimeout(function () { emit({ event: 'sync', data: { running: false, count: 144, username: 'mock' } }); }, 1500); return ok(); },
         get_level: function () { return level; },
-        search_collection: function () { return []; },
-        preview_release: function () { return null; },
-        lock_release: ok,
-        unlock_release: ok,
+        search_collection: function () { return [{ id: tl.release_id, artist: tl.artist, title: tl.title, year: tl.year, format: 'LP, Album' }]; },
+        preview_release: function () { return tl; },
+        lock_release: function () { learned = 3; emit({ event: 'tracklist', data: { tracklist: tl } }); emit({ event: 'locked', data: lockInfo() }); return ok(); },
+        unlock_release: function () { emit({ event: 'unlocked', data: {} }); return ok(); },
+        forget_album: function () { learned = 0; emit({ event: 'learned', data: lockInfo() }); return ok(); },
+        set_show_guide: ok,
+        choose_prints_folder: function () { return { ok: true, folder: 'D:\\Music\\VinylSpin fingerprints' }; },
         get_missing_records: function () { return [{ key: 'a', artist: 'Radiohead', album: 'OK Computer', track: 'Airbag', first_spun: '' }]; },
         remove_missing_records: function () { return { ok: true, removed: 1, rows: [] }; },
-        get_settings: function () { return { values: { RECORD_SECONDS: '12', LISTEN_INTERVAL_SEC: '15', SCROBBLE_COOLDOWN_SEC: '240', DISCORD_APP_ID: '1' }, secrets: { DISCOGS_TOKEN: true } }; },
+        get_settings: function () { return { values: { RECORD_SECONDS: '12', LISTEN_INTERVAL_SEC: '15', SCROBBLE_COOLDOWN_SEC: '240', DISCORD_APP_ID: '1' }, secrets: { DISCOGS_TOKEN: true }, prints: { folder: 'C:\\Users\\you\\AppData\\Roaming\\VinylSpin\\album_prints', default_folder: 'C:\\Users\\you\\AppData\\Roaming\\VinylSpin\\album_prints', picked: false, available: true } }; },
         save_settings: ok, open_url: ok, open_data_folder: ok, open_lastfm_profile: ok, search_discogs: ok,
         lastfm_begin_auth: ok, lastfm_finish_auth: function () { return { ok: true, session_key: 'mock-session-key' }; }
       };

@@ -138,61 +138,12 @@ def pending_message(
     )
 
 
-LEARN_SAMPLES_PER_TRACK = 3  # The confirming sample counts as 1; the rest are learned while the track plays.
-
-
-def should_recognize(hard_lock: bool, track_confirmed: bool, forced: bool) -> bool:
-    """Run Shazam/LocalFP this cycle? Skipped while a picker lock already has a confirmed track.
-
-    ``forced`` is set by Sample Now, which always runs one recognition cycle.
-    """
-    return forced or not (hard_lock and track_confirmed)
-
-
-def should_learn(hard_lock: bool, has_target: bool, learned: int, fingerprint) -> bool:
-    """Save this snippet as a learned sample of the locked track? Only under a picker lock, capped per track."""
-    return bool(hard_lock and has_target and fingerprint and learned < LEARN_SAMPLES_PER_TRACK)
-
-
-def should_idle(hard_lock: bool, track_confirmed: bool, learned: int, cap: int, forced: bool) -> bool:
-    """Stop capturing audio? True when a locked track is known, its learning is finished, and nothing forced a cycle.
-
-    While idle the loop waits (no capture, no Shazam) until a double-click, Sample Now, Unlock, or Stop wakes it.
-    """
-    return bool(hard_lock and track_confirmed and learned >= cap and not forced)
-
-
 RECOGNIZED_BY = {"shazam": "Shazam", "local_fp": "learned fingerprint"}
 
 
 def recognized_by_text(source: str | None) -> str:
     """Human label for how a track was recognised, so each confirmation line says which method matched."""
     return f"Recognized by {RECOGNIZED_BY.get(source or '', 'Shazam')}"
-
-
-def learn_progress_message(learned: int, cap: int = LEARN_SAMPLES_PER_TRACK) -> str:
-    """Per-cycle log line while a locked track is known. Says 'learned' once the cap is reached."""
-    if learned >= cap:
-        return f"[Audio] Locked track learned ({learned}/{cap} samples). Listening only; no more samples saved."
-    return f"[Audio] Learning the locked track ({learned}/{cap} samples)..."
-
-
-def gate_message(hard_lock: bool, confirmed: bool, recognize: bool, forced: bool, seeking: bool = False) -> str:
-    """Per-cycle log line that shows why this cycle recognizes or learns."""
-    if forced:
-        why = "Sample Now forced one recognition cycle"
-    elif hard_lock and confirmed and seeking:
-        why = "locked, listening for the next track"
-    elif hard_lock and confirmed:
-        why = "locked track is known, so recognition is skipped"
-    elif hard_lock:
-        why = "locked, no track confirmed yet"
-    else:
-        why = "automatic detection"
-    return (
-        f"[Gate] lock={'on' if hard_lock else 'off'}, confirmed={'yes' if confirmed else 'no'}, "
-        f"recognize={'yes' if recognize else 'no'} ({why})"
-    )
 
 
 def pressing_text(match: dict, medium: str) -> str:

@@ -207,14 +207,13 @@ class LoopTests(unittest.TestCase):
                 self.clock += 27
                 if not self.script:
                     self.eng.stop_event.set()
-                return None, [], -90.0, -78.0
+                return None, None, -90.0, -78.0
             return "missing.wav", [0.1, 0.2], -20.0, -10.0
 
         self.lookup = mock.Mock(return_value=None)
         self.search = mock.Mock(side_effect=lambda artist, track, *_a, **_k: SEARCH.get(track, {}))
         self.lastfm = mock.Mock(return_value=None)
         self.lb = mock.Mock(return_value=True)
-        self.save_fp = mock.Mock(return_value=True)
         for p in (
             mock.patch.object(vinyl_engine.session_log, "write", lambda *_: None),
             mock.patch.object(vg, "connect_discord_rpc", fake_connect),
@@ -223,8 +222,6 @@ class LoopTests(unittest.TestCase):
             mock.patch.object(vg, "search_track_releases", self.search),
             mock.patch.object(vg, "fetch_release_tracks", lambda rid, _h: MIX_TRACKLISTS[rid]),
             mock.patch.object(vg, "identify_track", fake_identify),
-            mock.patch.object(vg, "match_local_fingerprint", lambda *_a, **_k: None),
-            mock.patch.object(vg, "save_local_fingerprint", self.save_fp),
             mock.patch.object(vg, "scrobble_lastfm", self.lastfm),
             mock.patch.object(vg, "submit_listenbrainz", self.lb),
             mock.patch.object(vg, "LASTFM_API_KEY", "k"),
@@ -281,7 +278,6 @@ class LoopTests(unittest.TestCase):
         self.listen(X, X, X)
         self.assertEqual(self.scrobbled(), [])
         self.rpc.update.assert_not_called()
-        self.save_fp.assert_not_called()
         self.assertEqual([m["artist"] for m in vg.load_missing_records()], ["Slowdive"])
         self.assertEqual(self.last("missing"), {"count": 1})
         self.assertEqual(self.last("off_collection")["prompt"]["track"], "Alison")
@@ -298,7 +294,6 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.scrobbled(), ["Alison", "Machine Gun", "40 Days"])
         self.assertIsNone(self.eng.off_collection_prompt())
         self.assertEqual(len(vg.load_missing_records()), 1)  # One entry per record, not per track.
-        self.save_fp.assert_not_called()
 
     def test_approve_while_listening_updates_discord(self):
         with mock.patch.object(self.eng, "is_listening", return_value=True):

@@ -54,6 +54,16 @@ class FakeEngine:
     def lock_release(self, release_id, track_index=None):
         return {"ok": True}
 
+    def forget_album(self, release_id):
+        return {"ok": True}
+
+    def prints_info(self):
+        return {"folder": "C:\\prints", "default_folder": "C:\\prints", "picked": False, "available": True}
+
+    def set_prints_folder(self, folder):
+        self.prints_folder = folder
+        return {"ok": True} if folder != "bad" else {"ok": False, "error": "no such folder"}
+
     def unlock(self):
         return {"ok": True}
 
@@ -122,6 +132,59 @@ class ApiTests(unittest.TestCase):
         self.assertIn("DISCOGS_TOKEN", written)
         self.assertNotIn("LISTENBRAINZ_TOKEN", written)
 
+    def test_save_settings_moves_the_fingerprint_folder_only_when_asked(self):
+        with mock.patch.object(vinyl_api, "set_key"), mock.patch.object(vg, "reload_config"):
+            self.assertTrue(self.api.save_settings({"values": {}})["ok"])
+            self.assertFalse(hasattr(self.api._engine, "prints_folder"))
+            self.assertTrue(self.api.save_settings({"values": {}, "prints_folder": ""})["ok"])
+        self.assertEqual(self.api._engine.prints_folder, "")
+
+    def test_a_fingerprint_folder_that_cannot_be_used_saves_nothing(self):
+        with mock.patch.object(vinyl_api, "set_key") as set_key:
+            res = self.api.save_settings({"values": {"RECORD_SECONDS": "10"}, "prints_folder": "bad"})
+        self.assertEqual(res, {"ok": False, "error": "no such folder"})
+        set_key.assert_not_called()
+
+    def test_choosing_a_folder_only_reports_it(self):
+        fake = mock.Mock(FileDialog=mock.Mock(FOLDER=20))
+        self.api._window = mock.Mock()
+        with mock.patch.dict(sys.modules, {"webview": fake}):
+            self.api._window.create_file_dialog.return_value = ("D:\\Music",)
+            self.assertEqual(self.api.choose_prints_folder(), {"ok": True, "folder": "D:\\Music"})
+            self.api._window.create_file_dialog.return_value = None  # Cancelled.
+            self.assertEqual(self.api.choose_prints_folder(), {"ok": True, "folder": ""})
+            self.api._window.create_file_dialog.side_effect = RuntimeError("closed")
+            self.assertFalse(self.api.choose_prints_folder()["ok"])
+        self.assertFalse(hasattr(self.api._engine, "prints_folder"))
+
+    def test_skin_and_tutorial_choice_survive_a_restart(self):
+        with tempfile.TemporaryDirectory(prefix="vinylspin_look_test_") as tmp, mock.patch.dict(os.environ):
+            env = Path(tmp) / ".env"  # Its own settings file. Never the one the app would use.
+            env.touch()
+            for key in ("UI_SKIN", "SHOW_GUIDE"):
+                os.environ.pop(key, None)
+            with mock.patch.object(vg, "ENV_PATH", env):
+                vg.reload_config()
+                state = self.api.get_state()
+                self.assertEqual((state["skin"], state["show_guide"]), ("", True))
+                self.assertTrue(self.api.save_settings({"values": {"UI_SKIN": "dark-olive"}})["ok"])
+                self.assertTrue(self.api.set_show_guide(False)["ok"])
+                self.assertFalse(self.api.get_state()["show_guide"])
+                for key in ("UI_SKIN", "SHOW_GUIDE"):
+                    os.environ.pop(key, None)
+                vg.reload_config()  # What a new start reads.
+                state = self.api.get_state()
+                self.assertEqual((state["skin"], state["show_guide"]), ("dark-olive", False))
+                self.api.set_show_guide(True)
+                vg.reload_config()
+                self.assertTrue(self.api.get_state()["show_guide"])
+        vg.reload_config()
+
+    def test_settings_without_a_skin_leave_it_alone(self):
+        with mock.patch.object(vinyl_api, "set_key") as set_key, mock.patch.object(vg, "reload_config"):
+            self.api.save_settings({"values": {"RECORD_SECONDS": "10"}})
+        self.assertNotIn("UI_SKIN", {c.args[1] for c in set_key.call_args_list})
+
     def test_events_are_cached_and_not_sent_before_ready(self):
         window = mock.Mock()
         self.api._window = window
@@ -158,7 +221,7 @@ class ApiTests(unittest.TestCase):
 
     def test_picker_api_is_public_and_delegates_to_engine(self):
         public = [n for n in dir(self.api) if not n.startswith("_")]
-        for name in ("search_collection", "lock_release", "unlock_release"):
+        for name in ("search_collection", "lock_release", "unlock_release", "forget_album"):
             self.assertIn(name, public)
         with mock.patch.object(self.api._engine, "search_collection", return_value=[{"id": 7}]) as s:
             self.assertEqual(self.api.search_collection("tool"), [{"id": 7}])
@@ -169,6 +232,9 @@ class ApiTests(unittest.TestCase):
         with mock.patch.object(self.api._engine, "unlock", return_value={"ok": True}) as unlock:
             self.assertTrue(self.api.unlock_release()["ok"])
             unlock.assert_called_once_with()
+        with mock.patch.object(self.api._engine, "forget_album", return_value={"ok": True}) as forget:
+            self.assertTrue(self.api.forget_album(7)["ok"])
+            forget.assert_called_once_with(7)
 
     def test_search_collection_handles_none_query(self):
         with mock.patch.object(self.api._engine, "search_collection", return_value=[]) as s:
