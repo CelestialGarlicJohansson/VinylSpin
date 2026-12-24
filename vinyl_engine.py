@@ -59,6 +59,7 @@ class VinylEngine:
         self.discord_state = "idle"
         self._rpc_queue: list[dict] = []
         self._rpc_queue_lock = threading.Lock()
+        self._presence: dict | None = None  # Latest Discord activity, so it can be restored after Stop/Start.
         self._level_db = FLAT_DB
         self._level_ts = 0.0
         # Picker-lock learning: the confirmed track the next snippets are saved under (None when not learning).
@@ -267,11 +268,10 @@ class VinylEngine:
         self.emit("now", payload)
 
         release_id = match.get("id")
-        self._queue_rpc_update(
-            vg.build_discord_activity(
-                server_line, f"{pressing}{side_tag}", album_display, ts_int, cover_url, vg.discogs_release_url(release_id)
-            )
+        self._presence = vg.build_discord_activity(
+            server_line, f"{pressing}{side_tag}", album_display, ts_int, cover_url, vg.discogs_release_url(release_id)
         )
+        self._queue_rpc_update(self._presence)
         fp_copy = vg.fresh_manual_fingerprint(self.latest_fingerprint, self.latest_fingerprint_ts, now)
         threading.Thread(
             target=self._manual_side_effects,
@@ -350,6 +350,7 @@ class VinylEngine:
             return {"ok": False, "error": "That release has no tracklist to lock to."}
         self._set_tracklist(match)
         self.session.set_hard_lock(match.get("id"))
+        self._presence = None  # The previous record's activity no longer applies.
         label = f"{match.get('artist', '')} - {match.get('title', '')}"
         self.log(f"[Lock] Locked to '{label}'. Other releases are ignored.")
         if track_index is not None:
@@ -376,16 +377,15 @@ class VinylEngine:
         album = match.get("title", "")
         artist = match.get("artist", "")
         pressing = match.get("clean_format_str") or vg.format_pressing_display(match.get("format_str", "Vinyl"))
-        self._queue_rpc_update(
-            vg.build_discord_activity(
-                f"{artist} - {album} - Vinyl",
-                f"{pressing} \u00b7 waiting for a track",
-                album,
-                int(time.time()),
-                match.get("cover_image", ""),
-                vg.discogs_release_url(match.get("id")),
-            )
+        self._presence = vg.build_discord_activity(
+            f"{artist} - {album} - Vinyl",
+            f"{pressing} \u00b7 waiting for a track",
+            album,
+            int(time.time()),
+            match.get("cover_image", ""),
+            vg.discogs_release_url(match.get("id")),
         )
+        self._queue_rpc_update(self._presence)
 
     def locked_release(self) -> dict | None:
         """The active picker lock as {release_id, artist, title, waiting}, or None when auto-detecting."""
@@ -490,7 +490,7 @@ class VinylEngine:
         rpc = None
         last_detected_ts = 0.0
         presence_active = False
-        self.session.reset()  # Every Start begins a fresh session.
+        self.session.drop_pending()  # The confirmed track survives Stop/Start: no duplicate scrobble.
         self._sample_forced = False
 
         try:
@@ -500,6 +500,10 @@ class VinylEngine:
                 self._set_discord("error")
                 raise
             self._set_discord("active")
+            # Under a picker lock a known track may never be recognized again, so restore Discord right away.
+            # Without a lock it is restored once the track is heard (the record may have been changed).
+            if self.session.hard_lock and self._presence and not self._rpc_queue:
+                self._queue_rpc_update(self._presence)
 
             while not self.stop_event.is_set():
                 if await self._flush_queued_rpc(rpc):
@@ -623,6 +627,12 @@ class VinylEngine:
                             )
                         )
 
+                    # Same track as before Stop/Start: bring Discord back without scrobbling again.
+                    if decision.reason == "unchanged" and not presence_active and self._presence:
+                        await rpc.update(**self._presence)
+                        presence_active = True
+                        self.log(f"[Discord] Still spinning '{resolved_track}'; presence restored, not scrobbled again.")
+
                     # Side effects (missing-record log, tracklist/lock, LocalFP, Discord, scrobble) run only
                     # for a confirmed detection that differs from the last confirmed track.
                     if decision.is_new:  # Always a Discogs-matched track (see observe_detection).
@@ -676,7 +686,7 @@ class VinylEngine:
                             ),
                         )
 
-                        rpc_kwargs = vg.build_discord_activity(
+                        self._presence = vg.build_discord_activity(
                             server_line,
                             pressing_info,
                             album_display,
@@ -685,7 +695,7 @@ class VinylEngine:
                             vg.discogs_release_url(match.get("id")),
                         )
 
-                        await rpc.update(**rpc_kwargs)
+                        await rpc.update(**self._presence)
                         presence_active = True
 
                         in_cooldown, remaining = vg.is_in_cooldown(track_key, vg.SCROBBLE_COOLDOWN_SEC, now)
@@ -737,6 +747,7 @@ class VinylEngine:
                         await rpc.clear()
                         presence_active = False
                         self.session.reset()
+                        self._presence = None
                         self._set_tracklist(None)
                         self.emit("cleared", {})
                         self.log("[Discord] Cleared presence due to inactivity.")

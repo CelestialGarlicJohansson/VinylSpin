@@ -53,10 +53,10 @@ class SessionState:
         self.reset()
 
     def reset(self) -> None:
-        """Forget the spin (Stop/Start, inactivity timeout).
+        """Forget the spin (inactivity timeout). Stop/Start does NOT reset: see drop_pending.
 
         Under a picker lock the release lock AND the confirmed track survive: the record is still on the
-        platter after Stop/Start, so the locked track stays known. Only release_hard_lock() clears them.
+        platter, so the locked track stays known. Only release_hard_lock() clears them.
         """
         with self._lock:
             self.pending_key = ""
@@ -72,6 +72,15 @@ class SessionState:
         self.pending_key = ""
         self.pending_ts = 0.0
         self.pending_count = 0
+
+    def drop_pending(self) -> None:
+        """Start Listening: discard a half-confirmed candidate but keep the confirmed track.
+
+        Keeping it means a song that is still playing after Stop/Start counts as unchanged, so it is not
+        scrobbled a second time.
+        """
+        with self._lock:
+            self._clear_pending()
 
     def _commit(self, track_key: str, artist: str, release_id, source: str) -> None:
         self.last_track_key = track_key

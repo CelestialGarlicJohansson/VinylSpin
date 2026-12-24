@@ -303,10 +303,10 @@ class PickerLockTests(unittest.TestCase):
         self.assertIsNone(self.eng._learn)
 
     def test_start_stop_cycle_keeps_locked_track_so_no_recognition(self):
-        # Regression for the Start-after-double-click case: reset() must not forget the locked track.
+        # Regression for the Start-after-double-click case: Start must not forget the locked track.
         with mock.patch.object(vinyl_engine.threading, "Thread"):
             self.eng.lock_release(22896725, track_index=2)
-        self.eng.session.reset()  # What the listen loop does on every Start.
+        self.eng.session.drop_pending()  # What the listen loop does on every Start.
         self.assertFalse(vinyl_engine.should_recognize(self.eng.session.hard_lock, self.eng.session.last_track_key != "", False))
 
     def test_double_click_wakes_an_idle_loop(self):
@@ -363,6 +363,121 @@ class PickerLockTests(unittest.TestCase):
         )
         self.eng.unlock()
         self.assertIsNone(self.eng.locked_release())
+
+
+class RestartDedupTests(unittest.TestCase):
+    """Stop then Start Listening during a song must not scrobble it again.
+
+    Runs the real _listen_loop with a scripted recognizer. The timed cooldown is off, so only the
+    session state can block a duplicate.
+    """
+
+    def setUp(self):
+        self.rpc = mock.AsyncMock()
+        self.script: list = []
+        self.events: list[tuple[str, dict]] = []
+        self.eng = vinyl_engine.VinylEngine(lambda ev, data: self.events.append((ev, data)))
+        self.eng.collection = [dict(HALL_NASH)]
+
+        async def fake_connect(*_a, **_k):
+            return self.rpc
+
+        async def fake_identify(*_a, **_k):
+            title = self.script.pop(0)
+            if not self.script:
+                self.eng.stop_event.set()  # Last scripted sample: the loop exits after handling it.
+            if title is None:
+                return None
+            return {"artist": HALL_NASH["artist"], "title": title, "album": "Hall & Nash", "cover": "", "source": "shazam"}
+
+        self.lastfm = mock.Mock(return_value=True)
+        self.listenbrainz = mock.Mock(return_value=True)
+        patches = [
+            mock.patch.object(vg, "connect_discord_rpc", fake_connect),
+            mock.patch.object(vg, "record_audio_snippet", lambda *_a, **_k: ("missing.wav", [], -20.0, -10.0)),
+            mock.patch.object(vg, "identify_track", fake_identify),
+            mock.patch.object(vg, "scrobble_lastfm", self.lastfm),
+            mock.patch.object(vg, "submit_listenbrainz", self.listenbrainz),
+            mock.patch.object(vg, "record_scrobble_timestamp", mock.Mock()),
+            mock.patch.object(vg, "LASTFM_API_KEY", "k"),
+            mock.patch.object(vg, "LASTFM_API_SECRET", "s"),
+            mock.patch.object(vg, "LASTFM_SESSION_KEY", "sk"),
+            mock.patch.object(vg, "SCROBBLE_COOLDOWN_SEC", 0),
+            mock.patch.object(vg, "LISTEN_INTERVAL_SEC", 0),
+            mock.patch.object(vinyl_engine.Shazam, "__init__", lambda self, *a, **k: None),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _listen(self, *titles):
+        """One Start ... Stop cycle that hears ``titles`` in order (None = no match)."""
+        import asyncio
+
+        self.script = list(titles)
+        self.eng.stop_event.clear()
+        self.eng.wake_event.clear()
+        asyncio.run(self.eng._listen_loop(None))
+        errors = [d["message"] for ev, d in self.events if ev == "log" and "[Error]" in d["message"]]
+        self.assertEqual(errors, [])
+
+    def _scrobbled(self):
+        self.assertEqual(self.lastfm.call_count, self.listenbrainz.call_count)
+        return [c.args[1] for c in self.lastfm.call_args_list]
+
+    def test_restart_on_the_same_track_scrobbles_once_and_restores_discord(self):
+        self._listen("Dinner Plate")
+        first = self.rpc.update.call_args.kwargs
+        self.rpc.update.reset_mock()
+        self._listen("Dinner Plate", "Dinner Plate")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate"])
+        self.rpc.update.assert_called_once_with(**first)  # Same start time, sent once per restart.
+
+    def test_restart_waits_to_hear_the_track_before_restoring_discord(self):
+        self._listen("Dinner Plate")
+        self.rpc.update.reset_mock()
+        self._listen(None)
+        self.rpc.update.assert_not_called()
+
+    def test_different_track_after_restart_scrobbles(self):
+        self._listen("Dinner Plate")
+        self._listen("Schism")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate", "Schism"])
+
+    def test_inactivity_timeout_lets_a_replay_scrobble(self):
+        with mock.patch.object(vg, "INACTIVITY_TIMEOUT_SEC", -1):
+            self._listen("Dinner Plate", None, "Dinner Plate")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate", "Dinner Plate"])
+
+    def test_restart_drops_a_half_confirmed_candidate(self):
+        self.eng.session.observe("x::y", "x", discogs_confirmed=False, release_id=1)
+        self._listen(None)
+        self.assertEqual(self.eng.session.pending_key, "")
+
+    def test_manual_click_then_restart_does_not_scrobble_again(self):
+        self.eng._set_tracklist(dict(HALL_NASH))
+        with mock.patch.object(vinyl_engine.threading, "Thread"):
+            self.eng.manual_match(1)  # Dinner Plate
+        self._listen("Dinner Plate")
+        self._listen("Dinner Plate")
+        self.assertEqual(self._scrobbled(), [])  # The click's own scrobble thread is stubbed out.
+        self.assertEqual(self.rpc.update.call_count, 2)  # Queued on the first Start, restored on the second.
+
+    def test_locked_restart_restores_discord_without_recognition(self):
+        with mock.patch.object(vinyl_engine.threading, "Thread"):
+            self.eng.lock_release(22896725, track_index=1)
+
+        def capture(*_a, **_k):
+            self.eng.stop_event.set()
+            return None, [], -20.0, -10.0
+
+        with mock.patch.object(vg, "record_audio_snippet", capture):
+            self._listen()
+            first = self.rpc.update.call_args.kwargs
+            self.rpc.update.reset_mock()
+            self._listen()
+        self.rpc.update.assert_called_once_with(**first)
+        self.assertEqual(self._scrobbled(), [])
 
 
 if __name__ == "__main__":
