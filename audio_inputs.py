@@ -63,6 +63,7 @@ class AudioInputs:
         self._beside: set[str] | None = None  # Ids of all inputs when the chosen one was last there.
         self._new_list_at = 0.0  # Make a new list before opening an input from this time on, whatever Windows has.
         self._used = ""  # Id of the input last asked for.
+        self._outdated: bool | None = None  # Did Windows' list change before that input was open? None = not checked.
         self._named = ""  # Id of the input last named in the log.
         self._failed: set[str] = set()  # Windows' sound systems through which that input did not work.
         self._said: set[str] = set()  # Log lines about it, which need no repeating.
@@ -195,11 +196,15 @@ class AudioInputs:
             self._log(line)
 
     def interrupted(self) -> bool:
-        """The input in use has to be given up: another one was chosen, or somebody wants a new list."""
-        return self._let_go.is_set() or os.getenv(SAVED_AS, "") != self._used
+        """The input in use has to be given up: another one was chosen, or somebody wants a new list. Or something was
+        plugged in between looking up the number and opening it, so that the number may have opened another input."""
+        if self._outdated is None:
+            self._outdated = self.changed()
+        return self._outdated or self._let_go.is_set() or os.getenv(SAVED_AS, "") != self._used
 
     def _look_up(self) -> dict:
         self._used = saved = os.getenv(SAVED_AS, "")
+        self._outdated = None
         if self.changed() or time.monotonic() >= self._new_list_at:
             self._new_list()
         row = self._find(self._rows, saved)
@@ -212,6 +217,7 @@ class AudioInputs:
         if row["id"] != saved and os.getenv(SAVED_AS, "") == saved:
             self._save(row["id"])  # Chosen by the app, saved as a number, or renamed by Windows. From now on it stays.
         self._used = row["id"]
+        self._beside = {r["id"] for r in self._rows}
         if row["id"] != self._named:
             self._named = row["id"]
             self._failed.clear()

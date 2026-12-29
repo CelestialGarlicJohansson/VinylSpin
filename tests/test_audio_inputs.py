@@ -92,8 +92,8 @@ class MadeUpPC:
                 return self
 
             def feed(self):
-                while not done.wait(pc.block_sec):
-                    if self.name in pc.plugged and not {self.name, (self.system, self.name)} & pc.mute:
+                while not done.wait(pc.block_sec) and self.name in pc.plugged:  # Plugged in again, it has to be opened again.
+                    if not {self.name, (self.system, self.name)} & pc.mute:
                         level = 0.0 if self.name in pc.quiet else 0.1
                         callback(np.full((blocksize, 1), level, np.float32), blocksize, None, None)
 
@@ -177,6 +177,17 @@ class ChoiceTests(InputCase):
         self.pc.plugged[:] = [MAPPER, SCARLETT, WEBCAM, HEADSET]  # Another default input in Windows.
         self.assertEqual(self.use(), SCARLETT)
 
+    def test_a_number_that_changed_just_before_opening_is_given_up(self):
+        self.inputs.choose(SCARLETT)
+        for plugged, stays in ((True, False), (False, True)):
+            with self.inputs.use() as row:
+                if plugged:
+                    self.pc.plugged.insert(1, WEBCAM)
+                with vg.open_capture(row["index"], lambda _b: None):
+                    self.assertEqual((self.pc.open == [SCARLETT], not self.inputs.interrupted()), (stays, stays))
+                    self.pc.plugged.append(UCA202)  # Later on, this is no reason to stop.
+                    self.assertEqual(self.inputs.interrupted(), not stays)
+
     def test_a_new_list_is_made_only_when_something_changed(self):
         self.inputs.expire()
         before = self.pc.starts
@@ -228,12 +239,12 @@ class ChoiceTests(InputCase):
 
     def test_a_renamed_input_in_another_usb_port(self):
         """A name given in Windows belongs to the port: seen with a real UCA202."""
-        renamed, plain = "Line In (Behringer UCA202) (USB Audio CODEC )", "Microphone (USB Audio CODEC )"
+        renamed, plain = "Line In (Behringer UCA202) (USB Audio CODEC )", "Microphone (2- USB Audio CODEC )"
         self.pc.plugged.append(renamed)
         self.inputs.rescan()
         self.inputs.choose(renamed)
-        for old, new in ((renamed, plain), (plain, renamed)):  # There, and back again.
-            self.assertEqual(self.use(), old)
+        self.assertEqual(self.use(), renamed)
+        for old, new in ((renamed, plain), (plain, renamed), (renamed, plain)):  # There and back, after one use each.
             self.pc.plugged.remove(old)
             with self.assertRaisesRegex(vg.InputError, "is not connected"):
                 self.use()
@@ -573,15 +584,18 @@ class ListeningTests(InputCase):
 
     def test_another_usb_port_while_listening(self):
         plain = "Microphone (Focusrite USB Audio)"
-        self.start()
-        self.pc.plugged.remove(SCARLETT)
-        self.wait_for(lambda: self.signal() == "none")
-        self.pc.plugged.append(plain)
+        self.pc.block_sec = 0.05  # A sample takes 1 s, so the input is unplugged in the middle of its first one.
+        self.start(sampled=False)
         self.wait_for(lambda: self.signal() == "active")
-        self.assertEqual(self.pc.used[-1], plain)
-        page = [d for ev, d in self.events if ev == "inputs"][-1]
-        self.assertEqual(page["selected"], plain)
-        self.assertFalse([i for i in page["items"] if i.get("missing")])
+        for old, new in ((SCARLETT, plain), (plain, SCARLETT)):
+            self.pc.plugged.remove(old)
+            self.wait_for(lambda: self.signal() == "none")
+            self.pc.plugged.append(new)
+            self.wait_for(lambda: self.signal() == "active")
+            self.assertEqual(self.pc.used[-1], new)
+            page = [d for ev, d in self.events if ev == "inputs"][-1]
+            self.assertEqual(page["selected"], new)
+            self.assertFalse([i for i in page["items"] if i.get("missing")])
 
     def test_unplugging_in_the_middle_is_noticed_and_recovers(self):
         self.pc.block_sec = 0.02
