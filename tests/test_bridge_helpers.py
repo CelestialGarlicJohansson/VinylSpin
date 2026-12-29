@@ -121,6 +121,17 @@ class InputGroupingTests(unittest.TestCase):
         # Two could be the one: better none than the wrong one.
         self.assertIsNone(eh.find_input(self.rows(third, new), old))
 
+    def test_inputs_of_the_same_device(self):
+        renamed = "Line In (Behringer UCA202) (USB Audio CODEC )"
+        for other, same in {
+            "Microphone (USB Audio CODEC )": True, "Microphone (2- USB Audio CODEC )": True, renamed: True,
+            "Microphone (RODE NT-USB)": False, "Line In (Behringer UCA202)": False, "USB Audio CODEC": False,
+        }.items():
+            with self.subTest(other):
+                self.assertEqual(eh.same_device(renamed, other), same)
+        self.assertFalse(eh.same_device("Old Card", "Old Card 2"))
+        self.assertFalse(eh.same_device("Mic (USB) #2", "Line (USB) #2"))
+
     def test_until_the_user_chooses(self):
         self.assertEqual(eh.choose_input(eh.group_inputs(self.REAL))["label"], "Line In (Behringer UCA202)")
         self.assertEqual(eh.choose_input(self.rows("Microphone", "Line In (Realtek)"))["id"], "Line In (Realtek)")

@@ -30,7 +30,8 @@
 
    If your input is not in the list, connect it and click "Refresh". If it still does not
    appear, it may be turned off in Windows. In Windows 11, open Settings > System > Sound >
-   All sound devices, click the input, and choose "Allow".
+   All sound devices, click the input, and choose "Allow". In another USB port, Windows may
+   list it under another name.
 
    You can change the input while listening. "Signal" above the level meter shows what
    arrives:

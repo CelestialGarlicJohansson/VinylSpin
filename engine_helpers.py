@@ -99,6 +99,12 @@ def _same_input(a: str, b: str) -> bool:
     return _PORT_NUMBER_RE.sub("(", a) == _PORT_NUMBER_RE.sub("(", b)
 
 
+def same_device(a: str, b: str) -> bool:
+    """Do two inputs belong to the same kind of device? "Mic (USB Audio CODEC)" and "Line (2- USB Audio CODEC)" do."""
+    a, b = (_PORT_NUMBER_RE.sub("(", name).rpartition(" (")[2] for name in (a, b))
+    return a == b and a.endswith(")")
+
+
 def find_input(items: list[dict], saved_id: str) -> dict | None:
     """The row of the saved input, or None if it is not connected."""
     for item in items:

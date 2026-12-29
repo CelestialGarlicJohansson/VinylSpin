@@ -226,6 +226,45 @@ class ChoiceTests(InputCase):
         self.assertFalse(self.inputs.interrupted())
         self.assertEqual(self.saved(), "Line (2- USB Audio CODEC )")
 
+    def test_a_renamed_input_in_another_usb_port(self):
+        """A name given in Windows belongs to the port: seen with a real UCA202."""
+        renamed, plain = "Line In (Behringer UCA202) (USB Audio CODEC )", "Microphone (USB Audio CODEC )"
+        self.pc.plugged.append(renamed)
+        self.inputs.rescan()
+        self.inputs.choose(renamed)
+        for old, new in ((renamed, plain), (plain, renamed)):  # There, and back again.
+            self.assertEqual(self.use(), old)
+            self.pc.plugged.remove(old)
+            with self.assertRaisesRegex(vg.InputError, "is not connected"):
+                self.use()
+            self.pc.plugged.append(WEBCAM)  # Something else does not count.
+            with self.assertRaisesRegex(vg.InputError, "is not connected"):
+                self.use()
+            self.pc.plugged.remove(WEBCAM)
+            self.pc.plugged.append(new)
+            self.assertEqual(self.use(), new)
+            self.assertEqual((self.saved(), self.inputs.state()["selected"]), (new, new))
+            self.assertEqual(sum("is now called" in line for line in self.logs), 1)
+            self.logs.clear()
+
+    def test_another_input_of_the_same_device_does_not_take_over(self):
+        mic, line, stereo = "Microphone (Realtek Audio)", "Line In (Realtek Audio)", "Stereo Mix (Realtek Audio)"
+        self.pc.plugged += [mic, line]
+        self.inputs.rescan()
+        self.inputs.choose(mic)
+        self.use()
+        self.pc.plugged.remove(mic)
+        more = ["Line 1 (Realtek Audio)", stereo]
+        for new in ([], more):  # It was there all the time; and one of two is a guess.
+            self.pc.plugged += new
+            with self.assertRaisesRegex(vg.InputError, "is not connected"):
+                self.use()
+        self.pc.plugged[:] = [n for n in self.pc.plugged if n not in more]
+        self.inputs = self.app_start()  # The app does not know now what was there with the microphone.
+        with self.assertRaisesRegex(vg.InputError, "is not connected"):
+            self.use()
+        self.assertEqual(self.saved(), mic)
+
     def test_every_name_survives_the_settings_file(self):
         names = [
             "Bob's \"Mixer\"", "Mikrofon (Gerät für Übung)", "マイク (USB)", "In 1 = left # right",
@@ -531,6 +570,18 @@ class ListeningTests(InputCase):
         self.assertEqual(set(self.pc.used), {SCARLETT})
         self.assertEqual([d["selected"] for ev, d in self.events if ev == "inputs"][-1], SCARLETT)
         self.assertFalse([i for i in self.api.get_state()["inputs"]["items"] if i.get("missing")])
+
+    def test_another_usb_port_while_listening(self):
+        plain = "Microphone (Focusrite USB Audio)"
+        self.start()
+        self.pc.plugged.remove(SCARLETT)
+        self.wait_for(lambda: self.signal() == "none")
+        self.pc.plugged.append(plain)
+        self.wait_for(lambda: self.signal() == "active")
+        self.assertEqual(self.pc.used[-1], plain)
+        page = [d for ev, d in self.events if ev == "inputs"][-1]
+        self.assertEqual(page["selected"], plain)
+        self.assertFalse([i for i in page["items"] if i.get("missing")])
 
     def test_unplugging_in_the_middle_is_noticed_and_recovers(self):
         self.pc.block_sec = 0.02

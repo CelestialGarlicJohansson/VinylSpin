@@ -18,7 +18,7 @@ from ctypes import wintypes
 from dotenv import set_key
 
 import vinyl_gui as vg
-from engine_helpers import choose_input, find_input, group_inputs, missing_input
+from engine_helpers import choose_input, find_input, group_inputs, missing_input, same_device
 
 SAVED_AS = "AUDIO_DEVICE_NAME"  # Id of the chosen input, in the environment and in the .env file.
 NEW_LIST_SEC = 10.0  # While an input does not work, make a new list at most this often.
@@ -60,6 +60,7 @@ class AudioInputs:
         self._let_go = threading.Event()  # Somebody wants a new list, so the open input has to be closed.
         self._rows: list[dict] | None = None
         self._seen: list[str] = []  # What Windows had when the list was made.
+        self._beside: set[str] | None = None  # Ids of all inputs when the chosen one was last there.
         self._new_list_at = 0.0  # Make a new list before opening an input from this time on, whatever Windows has.
         self._used = ""  # Id of the input last asked for.
         self._named = ""  # Id of the input last named in the log.
@@ -74,11 +75,18 @@ class AudioInputs:
                     self._try_new_list(restart=False)  # PortAudio has only just started.
         return self._rows
 
-    @staticmethod
-    def _find(rows: list[dict], saved: str) -> dict | None:
+    def _find(self, rows: list[dict], saved: str) -> dict | None:
         """The row of the chosen input, or None if it is not connected."""
         if saved:
-            return find_input(rows, saved)
+            row = find_input(rows, saved)
+            if row is not None:
+                self._beside = {r["id"] for r in rows}
+            elif self._beside is not None:
+                # A name given in Windows belongs to one USB port. In another one, the input appears under the name it
+                # had at first. One that was there all the time is another input of the same device.
+                new = [r for r in rows if r["id"] not in self._beside and same_device(r["id"], saved)]
+                row = new[0] if len(new) == 1 else None
+            return row
         number = os.getenv("AUDIO_DEVICE_INDEX", "").strip()  # How the choice was saved up to version 1.2.
         return next((r for r in rows if number in [str(n) for _, n in r["ways"]]), None) or choose_input(rows)
 
@@ -199,6 +207,8 @@ class AudioInputs:
             self._doubt()
             self._named = ""
             raise vg.InputError(NOT_CONNECTED.format(missing_input(saved)["name"]) if saved else NO_INPUTS)
+        if saved and row["id"] != saved:
+            self._log(f"[Audio] '{missing_input(saved)['name']}' is now called '{row['label']}' in Windows (another USB port?).")
         if row["id"] != saved and os.getenv(SAVED_AS, "") == saved:
             self._save(row["id"])  # Chosen by the app, saved as a number, or renamed by Windows. From now on it stays.
         self._used = row["id"]
