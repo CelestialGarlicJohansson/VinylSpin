@@ -591,26 +591,9 @@ def scrobble_lastfm(
 
 
 def get_input_devices() -> list[tuple[int, str, str]]:
-    """(number, label, name) of each input PortAudio knows. Only the name is good for finding an input again."""
-    devices = sd.query_devices()
-    hostapis = sd.query_hostapis()
-    priority = {
-        "MME": 0,
-        "Windows WASAPI": 1,
-        "Windows DirectSound": 2,
-        "Windows WDM-KS": 9,
-    }
-    ranked = []
-    for idx, dev in enumerate(devices):
-        if dev.get("max_input_channels", 0) > 0:
-            api_name = hostapis[dev["hostapi"]]["name"]
-            prio = priority.get(api_name, 5)
-            label = f"[{idx}] {dev['name']} ({api_name}, {dev['max_input_channels']}ch)"
-            # Some drivers have line breaks and backslashes in a name, which do not survive in the .env file.
-            name = " ".join(dev["name"].replace("\\", "/").split())
-            ranked.append((prio, idx, label, f"{api_name}: {name}"))
-    ranked.sort(key=lambda x: (x[0], x[1]))
-    return [(idx, label, name) for _, idx, label, name in ranked]
+    """(number, sound system, name) of each input PortAudio knows. It lists the same input for several systems."""
+    systems = [api["name"].removeprefix("Windows ") for api in sd.query_hostapis()]
+    return [(i, systems[d["hostapi"]], d["name"]) for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
 
 
 def compute_audio_metrics(samples: np.ndarray) -> tuple[float, float, float]:

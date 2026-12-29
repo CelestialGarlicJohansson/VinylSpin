@@ -28,13 +28,16 @@
    "Start Listening". That is all most music needs: VinylSpin finds the album and
    scrobbles every track by itself. Sections 5a and 5b are for when it needs a hand.
 
-   If your input is not in the list, connect it and click "Refresh". You can also change
-   the input while listening. "Signal" above the level meter shows what arrives:
+   If your input is not in the list, connect it and click "Refresh". If it still does not
+   appear, it may be turned off in Windows. In Windows 11, open Settings > System > Sound >
+   All sound devices, click the input, and choose "Allow".
+
+   You can change the input while listening. "Signal" above the level meter shows what
+   arrives:
    - Active: VinylSpin hears sound.
    - Silent: the input works, but nothing is playing or the wrong input is selected.
    - No input: it is unplugged, used by another program, or blocked by Windows. The
-     status log at the bottom says more. If it is connected, try another entry with the
-     same name: Windows lists each input several times (MME, WASAPI, DirectSound).
+     status log at the bottom says more.
 
    Under the album art, choose what you are playing: Vinyl, CD, or Cassette. This sets
    the label shown on Discord and picks the right copy if you own an album in more than

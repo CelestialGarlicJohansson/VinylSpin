@@ -590,7 +590,7 @@
   function fillInputs(inputs) {
     var sel = $('inputSelect');
     sel.textContent = '';
-    ['Line-In', 'Microphone'].forEach(function (g) {
+    ['Line-In', 'Microphones and other inputs'].forEach(function (g) {
       var rows = (inputs.items || []).filter(function (r) { return r.group === g; });
       if (!rows.length) { return; }
       var og = document.createElement('optgroup');
@@ -1243,7 +1243,7 @@
       function svc() { var on = status === 'listening'; return { lastfm: { on: true, text: 'Last.fm: Scrobbling' }, listenbrainz: { on: true, text: 'ListenBrainz: Scrobbling' }, discord: { on: on, text: on ? 'Discord RPC: Active' : 'Discord RPC: Idle' } }; }
       function ok() { return { ok: true }; }
       return {
-        ready: function () { return { inputs: { items: [{ id: '2', label: '[2] Line In (Behringer UCA202) (MME, 2ch)', group: 'Line-In' }, { id: '1', label: '[1] Microphone Array (MME, 2ch)', group: 'Microphone' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, skin: '', show_guide: true, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
+        ready: function () { return { inputs: { items: [{ id: '2', label: 'Line In (Behringer UCA202)', group: 'Line-In' }, { id: '1', label: 'Microphone Array (Realtek Audio)', group: 'Microphones and other inputs' }, { id: '0', label: 'Windows default input', group: 'Microphones and other inputs' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, skin: '', show_guide: true, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
         refresh_inputs: function () { return this.ready().inputs; },
         select_input: ok,
         set_medium: function (key) { medium = key; emit({ event: 'medium', data: { medium: key } }); return ok(); },

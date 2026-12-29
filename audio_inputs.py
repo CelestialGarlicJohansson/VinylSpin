@@ -20,7 +20,7 @@ from dotenv import set_key
 import vinyl_gui as vg
 from engine_helpers import choose_input, find_input, group_inputs, missing_input
 
-SAVED_AS = "AUDIO_INPUT"  # Id of the chosen input, in the environment and in the .env file.
+SAVED_AS = "AUDIO_DEVICE_NAME"  # Id of the chosen input, in the environment and in the .env file.
 NEW_LIST_SEC = 10.0  # While an input does not work, make a new list at most this often.
 LET_GO_SEC = 10.0  # Do without a new list if the open input is not closed by then.
 
@@ -28,8 +28,12 @@ NO_INPUTS = "Windows has no sound input. Connect one, or turn one on in the Wind
 NOT_CONNECTED = "The input '{}' is not connected. Plug it in, or choose another one. Listening goes on once it is there."
 NOT_WORKING = (
     "The input '{}' does not work ({}). Another program may be using it, or Windows may block it (Windows Settings > "
-    "Privacy > Microphone). You can also choose another entry for the same device. VinylSpin keeps trying."
+    "Privacy > Microphone). VinylSpin keeps trying."
 )
+
+
+class TryAgain(vg.InputError):
+    """The input failed, but it may work right away: there is another way to open it, or Windows' list has changed."""
 
 
 class _Caps(ctypes.Structure):  # WAVEINCAPSW
@@ -59,6 +63,8 @@ class AudioInputs:
         self._new_list_at = 0.0  # Make a new list before opening an input from this time on, whatever Windows has.
         self._used = ""  # Id of the input last asked for.
         self._named = ""  # Id of the input last named in the log.
+        self._failed: set[str] = set()  # Windows' sound systems through which that input did not work.
+        self._said: set[str] = set()  # Log lines about it, which need no repeating.
 
     # ---- the list and the choice ------------------------------------------------------------------
     def rows(self) -> list[dict]:
@@ -74,7 +80,7 @@ class AudioInputs:
         if saved:
             return find_input(rows, saved)
         number = os.getenv("AUDIO_DEVICE_INDEX", "").strip()  # How the choice was saved up to version 1.2.
-        return next((r for r in rows if str(r["index"]) == number), None) or choose_input(rows)
+        return next((r for r in rows if number in [str(n) for _, n in r["ways"]]), None) or choose_input(rows)
 
     def state(self) -> dict:
         """For the page. A chosen input that is not connected is listed too, so that no other one looks chosen."""
@@ -133,6 +139,7 @@ class AudioInputs:
         """Needs the lock. PortAudio only looks for inputs when it starts."""
         before, rows = self._rows, []
         self._new_list_at, self._seen = math.inf, windows_inputs()
+        self._failed.clear()
         try:
             if restart:
                 if vg.sd._initialized:  # Not after a start that failed.
@@ -154,17 +161,30 @@ class AudioInputs:
     # ---- using the chosen input ---------------------------------------------------------------------
     @contextlib.contextmanager
     def use(self):
-        """Take the chosen input until the block ends, and give its row. Raises vg.InputError with the reason if it is
-        not connected or fails inside the block."""
+        """Take the chosen input until the block ends, and give its row with the number to open. Raises vg.InputError
+        with the reason if it is not connected or fails inside the block, or TryAgain."""
         while self._let_go.is_set():
             time.sleep(0.02)  # Whoever wants a new list goes first.
         with self._lock:
             row = self._look_up()
+            (system, number), *others = [way for way in row["ways"] if way[0] not in self._failed]
             try:
-                yield row
+                yield row | {"index": number}
             except (vg.InputError, vg.sd.PortAudioError) as e:
+                if self.changed():
+                    raise TryAgain(str(e)) from e  # Probably unplugged.
+                if others:
+                    self._failed.add(system)
+                    self._say_once(f"[Audio] '{row['label']}' does not work through {system} ({e}). Trying {others[0][0]}.")
+                    raise TryAgain(str(e)) from e
+                self._failed.clear()
                 self._doubt()
                 raise vg.InputError(NOT_WORKING.format(row["label"], e)) from e
+
+    def _say_once(self, line: str) -> None:
+        if line not in self._said:
+            self._said.add(line)
+            self._log(line)
 
     def interrupted(self) -> bool:
         """The input in use has to be given up: another one was chosen, or somebody wants a new list."""
@@ -184,5 +204,7 @@ class AudioInputs:
         self._used = row["id"]
         if row["id"] != self._named:
             self._named = row["id"]
+            self._failed.clear()
+            self._said.clear()
             self._log(f"[Audio] Using {row['label']}.")
         return row

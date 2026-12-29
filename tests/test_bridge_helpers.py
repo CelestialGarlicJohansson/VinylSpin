@@ -11,56 +11,121 @@ import engine_helpers as eh  # noqa: E402
 
 
 class InputGroupingTests(unittest.TestCase):
-    DEVICES = [
-        (2, "[2] Line In (Behringer UCA202) (MME, 2ch)", "MME: Line In (Behringer UCA202)"),
-        (1, "[1] Microphone Array (Realtek) (MME, 2ch)", "MME: Microphone Array (Realtek)"),
-        (4, "[4] USB Audio CODEC (MME, 2ch)", "MME: USB Audio CODEC"),
+    # What PortAudio lists on a real PC with four inputs. The last eight are WDM-KS.
+    REAL = [
+        (0, "MME", "Microsoft Sound Mapper - Input"),
+        (1, "MME", "SteelSeries Sonar - Microphone "),
+        (2, "MME", "Headset Microphone (Arctis 7 Ch"),
+        (3, "MME", "Microphone (RODE NT-USB)"),
+        (4, "MME", "Line In (Behringer UCA202) (USB"),
+        (20, "DirectSound", "Primary Sound Capture Driver"),
+        (21, "DirectSound", "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)"),
+        (22, "DirectSound", "Headset Microphone (Arctis 7 Chat)"),
+        (23, "DirectSound", "Microphone (RODE NT-USB)"),
+        (24, "DirectSound", "Line In (Behringer UCA202) (USB Audio CODEC )"),
+        (54, "WASAPI", "Headset Microphone (Arctis 7 Chat)"),
+        (55, "WASAPI", "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)"),
+        (56, "WASAPI", "Microphone (RODE NT-USB)"),
+        (57, "WASAPI", "Line In (Behringer UCA202) (USB Audio CODEC )"),
+        (59, "WDM-KS", "Microphone (HD Pro Webcam C920)"),
+        (63, "WDM-KS", "SteelSeries Sonar - Stream (SteelSeries_Sonar_VAD Stream Wave)"),
+        (65, "WDM-KS", "SteelSeries Sonar - Microphone (SteelSeries_Sonar_VAD Chat Capture Wave)"),
+        (70, "WDM-KS", "Microphone (Steam Streaming Microphone Wave)"),
+        (73, "WDM-KS", "Microphone (RODE NT-USB)"),
+        (76, "WDM-KS", "Input (Steam Streaming Speakers Wave)"),
+        (79, "WDM-KS", "Microphone (USB Audio CODEC)"),
+        (80, "WDM-KS", "Headset Microphone (Arctis 7 Chat)"),
     ]
 
     @staticmethod
-    def rows(*names):
-        return eh.group_inputs([(i, f"[{i}] {name}", name) for i, name in enumerate(names)])
+    def rows(*names, systems=("MME", "DirectSound", "WASAPI")):
+        """The rows for inputs with these names. An input has the number 100 * sound system + place in the list."""
+        every = {
+            "MME": ["Sound Mapper"] + [n[:31] for n in names], "DirectSound": ["Primary Driver", *names], "WASAPI": names,
+        }
+        return eh.group_inputs([(100 * s + i, api, n) for s, api in enumerate(systems) for i, n in enumerate(every[api])])
 
-    def found(self, saved, *names):
-        row = eh.find_input(self.rows(*names), saved)
-        return row and row["index"]
+    def test_one_row_for_each_input(self):
+        rows = eh.group_inputs(self.REAL)
+        self.assertEqual([(r["label"], r["group"], dict(r["ways"])) for r in rows], [
+            ("Headset Microphone (Arctis 7 Chat)", eh.OTHER_INPUTS, {"MME": 2, "DirectSound": 22, "WASAPI": 54}),
+            ("SteelSeries Sonar - Microphone", eh.OTHER_INPUTS, {"MME": 1, "DirectSound": 21, "WASAPI": 55}),
+            ("Microphone (RODE NT-USB)", eh.OTHER_INPUTS, {"MME": 3, "DirectSound": 23, "WASAPI": 56}),
+            ("Line In (Behringer UCA202)", eh.LINE_IN, {"MME": 4, "DirectSound": 24, "WASAPI": 57}),
+            ("Windows default input", eh.OTHER_INPUTS, {"MME": 0, "DirectSound": 20}),
+        ])
+        self.assertEqual([api for api, _ in rows[0]["ways"]], ["MME", "DirectSound", "WASAPI"])  # In this order.
 
-    def test_groups_line_in_and_microphone(self):
-        by_number = {r["index"]: r["group"] for r in eh.group_inputs(self.DEVICES)}
-        self.assertEqual(by_number, {2: "Line-In", 1: "Microphone", 4: "Line-In"})
-
-    def test_a_saved_input_is_found_by_name(self):
-        rows = eh.group_inputs(self.DEVICES)
-        self.assertEqual(eh.find_input(rows, "MME: Microphone Array (Realtek)")["index"], 1)
-
-    def test_a_saved_input_that_is_gone_is_not_replaced_by_another(self):
-        self.assertIsNone(eh.find_input(eh.group_inputs(self.DEVICES), "MME: Line (Scarlett)"))
-        self.assertIsNone(eh.find_input([], "MME: Line (Scarlett)"))
+    def test_names_that_mme_cuts_to_the_same_are_not_mixed_up(self):
+        a, b = "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)", "VoiceMeeter Output (VB-Audio VoiceMeeter AUX VAIO)"
+        rows = self.rows(a, b)
+        self.assertEqual([(r["id"], r["ways"]) for r in rows[:-1]], [
+            (a, [("DirectSound", 101), ("WASAPI", 200)]), (b, [("DirectSound", 102), ("WASAPI", 201)]),
+        ])
+        one = eh.group_inputs([(0, "MME", "Mapper"), (1, "MME", a[:31]), (2, "WASAPI", a), (3, "WASAPI", b)])
+        self.assertEqual([r["ways"] for r in one[:-1]], [[("WASAPI", 2)], [("WASAPI", 3)]])  # Which one is MME's?
 
     def test_inputs_with_the_same_name_are_told_apart(self):
-        ids = [r["id"] for r in self.rows("MME: Line (Mixer)", "MME: Line (Mixer)", "MME: Mic", "MME: Line (Mixer)")]
-        self.assertEqual(ids, ["MME: Line (Mixer)", "MME: Line (Mixer) #2", "MME: Mic", "MME: Line (Mixer) #3"])
+        rows = self.rows("Line (Mixer)", "Mic", "Line (Mixer)")
+        self.assertEqual([(r["id"], r["ways"][0]) for r in rows], [
+            ("Line (Mixer)", ("MME", 1)), ("Line (Mixer) #2", ("MME", 3)), ("Mic", ("MME", 2)), ("Windows default input", ("MME", 0)),
+        ])
+        self.assertEqual([len(r["ways"]) for r in rows[:2]], [1, 1])  # Another system may have them the other way round.
+
+    def test_nothing_is_lost_when_a_sound_system_is_missing(self):
+        name = "Analogue 1 + 2 (Focusrite USB Audio)"
+        for systems in (("MME", "DirectSound"), ("DirectSound", "WASAPI"), ("MME", "WASAPI"), ("WASAPI",), ("DirectSound",)):
+            with self.subTest(systems):
+                rows = [r for r in self.rows(name, systems=systems) if r["id"] != eh.DEFAULT_INPUT]
+                self.assertEqual([(r["id"], [api for api, _ in r["ways"]]) for r in rows], [(name, list(systems))])
+        self.assertEqual([r["id"] for r in self.rows(name, systems=("MME",))], [name[:31], eh.DEFAULT_INPUT])
+
+    def test_an_input_only_one_sound_system_knows_is_listed(self):
+        rows = eh.group_inputs([(0, "MME", "Mapper"), (1, "MME", "Old Card"), (2, "MME", "Mic (A)"), (3, "WASAPI", "Mic (A)")])
+        self.assertEqual([(r["id"], r["ways"]) for r in rows], [
+            ("Mic (A)", [("MME", 2), ("WASAPI", 3)]), ("Old Card", [("MME", 1)]), ("Windows default input", [("MME", 0)]),
+        ])
+
+    def test_without_a_default_the_first_input_is_not_mistaken_for_it(self):
+        rows = eh.group_inputs([(0, "MME", "Mic (A)"), (1, "DirectSound", "Mic (A)"), (2, "WASAPI", "Mic (A)")])
+        self.assertEqual([r["id"] for r in rows], ["Mic (A)"])
+
+    def test_a_name_is_short_but_keeps_the_device(self):
+        for name, label in {
+            "Line In (Behringer UCA202) (USB Audio CODEC )": "Line In (Behringer UCA202)",
+            "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)": "SteelSeries Sonar - Microphone",
+            "Analogue 1 + 2 (Focusrite USB Audio)": "Analogue 1 + 2 (Focusrite USB Audio)",
+            "Line (1/2) (Audient iD14)": "Line (1/2) (Audient iD14)",
+            "Line (Line 6 Helix)": "Line (Line 6 Helix)",
+            "Microphone (Realtek(R) Audio)": "Microphone (Realtek(R) Audio)",
+            "Mic (Foo (R) Audio)": "Mic (Foo (R) Audio)",
+            "Odd ()": "Odd ()",
+            "Plain": "Plain",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.rows(name)[0]["label"], label)
+                self.assertEqual(eh.missing_input(name)["label"], f"{label} (not connected)")
+        both = [r["label"] for r in self.rows("In (Mixer) (Left Box)", "In (Mixer) (Right Box)")[:2]]
+        self.assertEqual(both, ["In (Mixer) (Left Box)", "In (Mixer) (Right Box)"])  # Short, they would look the same.
+
+    def test_a_saved_input_that_is_gone_is_not_replaced_by_another(self):
+        rows = eh.group_inputs(self.REAL)
+        self.assertEqual(eh.find_input(rows, "Microphone (RODE NT-USB)")["ways"][0], ("MME", 3))
+        self.assertIsNone(eh.find_input(rows, "Line (Scarlett)"))
+        self.assertIsNone(eh.find_input([], "Line (Scarlett)"))
 
     def test_the_same_input_in_another_usb_port(self):
-        old, new = "Windows WASAPI: Line (USB Audio CODEC )", "Windows WASAPI: Line (3- USB Audio CODEC )"
-        self.assertEqual(self.found(old, "Windows WASAPI: Mic", new), 1)
-        self.assertEqual(self.found(new, "Windows WASAPI: Mic", old), 1)
-        self.assertIsNone(self.found(old, "MME: Line (3- USB Audio CODEC )"))
-        # MME cuts names to 31 characters, so with the number in it the end is gone.
-        full, cut = "MME: Microphone (USB Audio CODEC )", "MME: Microphone (2- USB Audio CODEC"
-        self.assertEqual(self.found(full, "MME: Microphone (USB Webcam)", cut), 1)
-        self.assertEqual(self.found(cut, "MME: Microphone (USB Webcam)", full), 1)
+        old, new, third = (f"Line ({n}USB Audio CODEC )" for n in ("", "3- ", "2- "))
+        self.assertEqual(eh.find_input(self.rows("Mic", new), old)["id"], new)
+        self.assertEqual(eh.find_input(self.rows("Mic", old), new)["id"], old)
         # Two could be the one: better none than the wrong one.
-        self.assertIsNone(self.found(old, "Windows WASAPI: Line (2- USB Audio CODEC )", new))
+        self.assertIsNone(eh.find_input(self.rows(third, new), old))
 
-    def test_until_the_user_chooses_the_uca202_is_used(self):
-        self.assertEqual(eh.choose_input(eh.group_inputs(self.DEVICES))["index"], 2)
-
-    def test_no_devices(self):
+    def test_until_the_user_chooses(self):
+        self.assertEqual(eh.choose_input(eh.group_inputs(self.REAL))["label"], "Line In (Behringer UCA202)")
+        self.assertEqual(eh.choose_input(self.rows("Microphone", "Line In (Realtek)"))["id"], "Line In (Realtek)")
+        self.assertEqual(eh.choose_input(self.rows("Microphone", "Headset"))["id"], eh.DEFAULT_INPUT)
         self.assertIsNone(eh.choose_input([]))
-
-    def test_without_uca202_prefers_first_line_in(self):
-        self.assertEqual(eh.choose_input(self.rows("MME: Microphone", "MME: Line In (Realtek)"))["index"], 1)
 
 
 class TracklistPayloadTests(unittest.TestCase):

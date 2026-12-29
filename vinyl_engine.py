@@ -37,7 +37,7 @@ from engine_helpers import (
 )
 from album_follow import NEAR_CHANGE_SEC, AlbumClock, parse_length
 from album_prints import AlbumPrints, Found, Take, resample
-from audio_inputs import AudioInputs
+from audio_inputs import AudioInputs, TryAgain
 from discord_link import DiscordLink
 from off_collection import HeardTrack, OffCollectionState, OffRecord, off_track_key, same_artist
 from vinyl_session import SessionState, observe_detection
@@ -214,7 +214,9 @@ class VinylEngine:
     def _input_failed(self, error: vg.InputError) -> None:
         """Say why nothing can be heard, once. Listening goes on, and tries again after the usual pause."""
         self._quiet_blocks = SILENT_BLOCKS  # What was heard before says nothing about the input once it is back.
-        if str(error) != self._input_fault:
+        if isinstance(error, TryAgain):
+            self._input_fault = self._input_fault or str(error)  # Not the last word, so nothing to say yet.
+        elif str(error) != self._input_fault:
             self._input_fault = str(error)
             self.log(f"[!] {error}")
 
@@ -224,8 +226,9 @@ class VinylEngine:
             self._signal_from, self._quiet_blocks = row["id"], SILENT_BLOCKS
 
     def _record_sample(self) -> tuple | None:
-        """(WAV, samples) of one sample. (None, None) if it is silent or the input fails. None if it was cut short,
-        because another input was chosen or somebody looks for new ones. Runs in a thread of its own."""
+        """(WAV, samples) of one sample. (None, None) if it is silent or the input fails. None if the next one should
+        follow at once: another input was chosen, somebody looks for new ones, or there is another way to open it.
+        Runs in a thread of its own."""
         try:
             with self.inputs.use() as row:
                 self._signal_starts(row)
@@ -241,7 +244,7 @@ class VinylEngine:
                 )
         except vg.InputError as e:
             self._input_failed(e)
-            return None, None
+            return None if isinstance(e, TryAgain) else (None, None)
         if wav_path is None and self.inputs.interrupted():
             return None
         return wav_path, samples
@@ -732,8 +735,9 @@ class VinylEngine:
                 await self._follow_sound(rpc, shazam)
             except vg.InputError as e:
                 self._input_failed(e)
-                self.log("[Follow] Following is off.")
-                self._stop_follow()
+                if not isinstance(e, TryAgain):
+                    self.log("[Follow] Following is off.")
+                    self._stop_follow()
             self._take = None  # Another input was opened, so there is a gap in the sound of this track.
 
     async def _follow_sound(self, rpc, shazam) -> None:

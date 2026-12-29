@@ -22,24 +22,28 @@ import vinyl_engine  # noqa: E402
 import vinyl_gui as vg  # noqa: E402
 
 MAPPER, HEADSET, WEBCAM = "Sound Mapper", "Microphone (Headset)", "Microphone (Webcam)"
-SCARLETT, UCA202 = "Analogue 1 + 2 (Focusrite USB A", "Line In (Behringer UCA202)"
+SCARLETT, UCA202 = "Analogue 1 + 2 (Focusrite USB Audio)", "Line In (Behringer UCA202)"
+DEFAULT = "Windows default input"
 real_sleep = asyncio.sleep
 
 
 class MadeUpPC:
-    """PortAudio as it is on Windows: it lists the inputs when it starts, and an MME number opens whatever has that
-    number in Windows right now, even if PortAudio's own list is old."""
+    """PortAudio as it is on Windows: it lists the inputs when it starts, once for each sound system. An MME number opens
+    whatever has that number in Windows right now, even if PortAudio's own list is old."""
+
+    SYSTEMS = ("MME", "Windows DirectSound", "Windows WASAPI", "Windows WDM-KS")
 
     def __init__(self, *plugged):
         self.plugged = list(plugged)
-        self.known: list[str] = []
+        self.known: list[tuple[int, str]] = []  # (sound system, complete name)
         self.starts = 0
         self.fail_starts = 0
         self.stopped_while_open: list[str] = []  # PortAudio would crash or hang.
         self.open: list[str] = []  # Names of the inputs that are open now...
-        self.used: list[str] = []  # ...and of all that were opened, in order.
-        self.broken: set[str] = set()  # Cannot be opened.
-        self.mute: set[str] = set()  # Open, but send no data.
+        self.used: list[str] = []  # ...and of all that were opened, in order...
+        self.through: list[str] = []  # ...with the sound system.
+        self.broken: set = set()  # Cannot be opened: a name, or (sound system, name).
+        self.mute: set = set()  # The same for those that open, but send no data.
         self.quiet: set[str] = set()  # Send data, but no sound.
         self.block_sec = 0.001  # Much faster than real sound.
         self.restart()
@@ -58,11 +62,16 @@ class MadeUpPC:
             self.fail_starts -= 1
             raise vg.sd.PortAudioError("Error initializing PortAudio")
         vg.sd._initialized = 1
-        self.known = list(self.plugged)
+        self.known = [(system, n) for system in range(4) for n in self.plugged if system < 2 or n != MAPPER]
         self.starts += 1
 
     def query_devices(self, number=None):
-        rows = [{"name": n, "hostapi": 0, "max_input_channels": 2} for n in self.known]
+        rows = [{"name": n if system else n[:31], "hostapi": system, "max_input_channels": 2} for system, n in self.known]
+        rows.append({"name": "Speakers", "hostapi": 0, "max_input_channels": 0})
+        return rows if number is None else rows[number]
+
+    def query_hostapis(self, number=None):
+        rows = [{"name": n} for n in self.SYSTEMS]
         return rows if number is None else rows[number]
 
     def stream(self, device=None, blocksize=0, callback=None, **_):
@@ -70,17 +79,21 @@ class MadeUpPC:
 
         class Stream:
             def __enter__(self):
-                self.name = pc.plugged[device] if device < len(pc.plugged) else None
-                if self.name is None or self.name in pc.broken:
+                system, self.name = pc.known[device]
+                if system == 0:
+                    self.name = pc.plugged[device] if device < len(pc.plugged) else None
+                self.system = pc.SYSTEMS[system].removeprefix("Windows ")
+                if self.name not in pc.plugged or {self.name, (self.system, self.name)} & pc.broken:
                     raise vg.sd.PortAudioError("Error opening InputStream: Device unavailable")
                 pc.open.append(self.name)
                 pc.used.append(self.name)
+                pc.through.append(self.system)
                 threading.Thread(target=self.feed, daemon=True).start()
                 return self
 
             def feed(self):
                 while not done.wait(pc.block_sec):
-                    if self.name in pc.plugged and self.name not in pc.mute:
+                    if self.name in pc.plugged and not {self.name, (self.system, self.name)} & pc.mute:
                         level = 0.0 if self.name in pc.quiet else 0.1
                         callback(np.full((blocksize, 1), level, np.float32), blocksize, None, None)
 
@@ -99,14 +112,14 @@ class InputCase(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         for p in (
             mock.patch.object(vg, "ENV_PATH", Path(folder.name) / ".env"),  # Never the real settings.
-            mock.patch.dict(os.environ, {"AUDIO_INPUT": "", "AUDIO_DEVICE_INDEX": ""}),
+            mock.patch.dict(os.environ, {"AUDIO_DEVICE_NAME": "", "AUDIO_DEVICE_INDEX": ""}),
             mock.patch.object(audio_inputs, "windows_inputs", self.pc.windows_inputs),
             mock.patch.object(vinyl_engine.session_log, "write", lambda *_: None),
             mock.patch.object(vg.sd, "_initialized", 1),
             mock.patch.object(vg.sd, "_terminate", self.pc.terminate),
             mock.patch.object(vg.sd, "_initialize", self.pc.restart),
             mock.patch.object(vg.sd, "query_devices", self.pc.query_devices),
-            mock.patch.object(vg.sd, "query_hostapis", lambda i=None: {"name": "MME"} if i is not None else [{"name": "MME"}]),
+            mock.patch.object(vg.sd, "query_hostapis", self.pc.query_hostapis),
             mock.patch.object(vg.sd, "InputStream", self.pc.stream),
         ):
             p.start()
@@ -115,7 +128,7 @@ class InputCase(unittest.TestCase):
 
     @staticmethod
     def saved():
-        return dotenv_values(vg.ENV_PATH).get("AUDIO_INPUT")
+        return dotenv_values(vg.ENV_PATH).get("AUDIO_DEVICE_NAME")
 
     def wait_for(self, what, sec=5.0):
         end = time.monotonic() + sec
@@ -141,18 +154,23 @@ class ChoiceTests(InputCase):
 
     def use(self):
         """Open the chosen input the way the app does. Returns the input that was really opened."""
-        with self.inputs.use() as row, vg.open_capture(row["index"], lambda _b: None):
-            return self.pc.open[0]
+        for _ in range(3):  # As many as there are ways to open it.
+            try:
+                with self.inputs.use() as row, vg.open_capture(row["index"], lambda _b: None):
+                    return self.pc.open[0]
+            except audio_inputs.TryAgain:
+                pass
+        self.fail("It never gives up")
 
     def test_the_choice_stays_when_the_numbers_move(self):
-        self.inputs.choose("MME: " + SCARLETT)
+        self.inputs.choose(SCARLETT)
         self.pc.plugged.insert(1, WEBCAM)
         self.inputs.rescan()
-        self.assertEqual(self.shown(), f"[3] {SCARLETT} (MME, 2ch)")
+        self.assertEqual(self.shown(), SCARLETT)
         self.assertEqual(self.use(), SCARLETT)
 
     def test_an_old_number_is_never_opened(self):
-        self.inputs.choose("MME: " + SCARLETT)
+        self.inputs.choose(SCARLETT)
         self.assertEqual(self.use(), SCARLETT)
         self.pc.plugged[:] = [MAPPER, WEBCAM, HEADSET, SCARLETT]  # Nobody presses Refresh.
         self.assertEqual(self.use(), SCARLETT)
@@ -167,55 +185,56 @@ class ChoiceTests(InputCase):
         self.assertEqual(self.pc.starts, before + 1)
 
     def test_an_input_that_is_not_connected_stays_chosen(self):
-        self.inputs.choose("MME: " + SCARLETT)
+        self.inputs.choose(SCARLETT)
         self.pc.plugged.remove(SCARLETT)
         self.inputs = self.app_start()  # Opened once without the interface.
-        self.assertEqual(self.shown(), f"{SCARLETT} (MME, not connected)")
-        with self.assertRaisesRegex(vg.InputError, "Focusrite USB A' is not connected"):
+        self.assertEqual(self.shown(), f"{SCARLETT} (not connected)")
+        with self.assertRaisesRegex(vg.InputError, r"Focusrite USB Audio\)' is not connected"):
             self.use()
-        self.assertEqual(self.saved(), "MME: " + SCARLETT)
+        self.assertEqual(self.saved(), SCARLETT)
         self.assertEqual(self.pc.used, [])
         self.pc.plugged.append(SCARLETT)
         self.assertEqual(self.use(), SCARLETT)
-        self.assertEqual(self.shown(), f"[2] {SCARLETT} (MME, 2ch)")
+        self.assertEqual(self.shown(), SCARLETT)
 
     def test_a_number_saved_by_an_older_version_becomes_a_name(self):
         os.environ["AUDIO_DEVICE_INDEX"] = "2"
-        self.assertEqual(self.shown(), f"[2] {SCARLETT} (MME, 2ch)")
+        self.assertEqual(self.shown(), SCARLETT)
         self.assertIsNone(self.saved())  # Only looking changes nothing: the interface may not be plugged in yet.
         self.assertEqual(self.use(), SCARLETT)
-        self.assertEqual(self.saved(), "MME: " + SCARLETT)
+        self.assertEqual(self.saved(), SCARLETT)
         self.pc.plugged.insert(1, WEBCAM)
         self.assertEqual(self.use(), SCARLETT)
 
     def test_the_apps_own_choice_is_open_until_it_is_used(self):
-        self.assertEqual(self.shown(), f"[0] {MAPPER} (MME, 2ch)")
+        self.assertEqual(self.shown(), DEFAULT)
         self.pc.plugged.append(UCA202)
         self.inputs.rescan()
-        self.assertEqual(self.shown(), f"[3] {UCA202} (MME, 2ch)")
+        self.assertEqual(self.shown(), UCA202)
         self.assertEqual(self.use(), UCA202)
         self.pc.plugged.remove(UCA202)
         self.inputs.rescan()
-        self.assertEqual(self.shown(), f"{UCA202} (MME, not connected)")  # Not silently the microphone.
+        self.assertEqual(self.shown(), f"{UCA202} (not connected)")  # Not silently the microphone.
 
     def test_another_usb_port_is_remembered(self):
         self.pc.plugged[:] = [MAPPER, HEADSET, "Line (USB Audio CODEC )"]
         self.inputs = self.app_start()
-        self.inputs.choose("MME: Line (USB Audio CODEC )")
+        self.inputs.choose("Line (USB Audio CODEC )")
         self.use()
         self.pc.plugged[:] = [MAPPER, HEADSET, "Line (2- USB Audio CODEC )"]
         self.assertEqual(self.use(), "Line (2- USB Audio CODEC )")
         self.assertFalse(self.inputs.interrupted())
-        self.assertEqual(self.saved(), "MME: Line (2- USB Audio CODEC )")
+        self.assertEqual(self.saved(), "Line (2- USB Audio CODEC )")
 
     def test_every_name_survives_the_settings_file(self):
         names = [
             "Bob's \"Mixer\"", "Mikrofon (Gerät für Übung)", "マイク (USB)", "In 1 = left # right",
             "Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0\r\n;(WH-1000XM3))", "Ends with \\",
         ]
-        self.pc.plugged[:] = names
+        self.pc.plugged[:] = [MAPPER, *names]
         self.inputs = self.app_start()
-        for number, row in enumerate(self.inputs.rows()):
+        self.assertEqual(len(self.inputs.rows()), len(names) + 1)
+        for number, row in enumerate(self.inputs.rows()[:-1]):
             with self.subTest(names[number]):
                 self.inputs.choose(row["id"])
                 vg.load_dotenv(vg.ENV_PATH, override=True)  # As the app does when it starts or settings are saved.
@@ -232,7 +251,7 @@ class ChoiceTests(InputCase):
         self.assertEqual(self.use(), HEADSET)
 
     def test_portaudio_that_did_not_start_is_started_again(self):
-        self.inputs.choose("MME: " + SCARLETT)
+        self.inputs.choose(SCARLETT)
         self.pc.fail_starts = 1
         self.inputs.rescan()
         self.assertIn("Could not list the sound inputs", self.logs[-1])
@@ -241,12 +260,12 @@ class ChoiceTests(InputCase):
         self.assertEqual(self.use(), SCARLETT)
 
     def test_a_failing_input_is_looked_up_again_only_now_and_then(self):
-        self.inputs.choose("MME: " + SCARLETT)
+        self.inputs.choose(SCARLETT)
         self.pc.broken.add(SCARLETT)
         self.inputs.expire()
         before = self.pc.starts
         for _ in range(5):
-            with self.assertRaisesRegex(vg.InputError, r"Focusrite USB A \(MME, 2ch\)' does not work \(Error opening"):
+            with self.assertRaisesRegex(vg.InputError, r"Focusrite USB Audio\)' does not work \(Error opening"):
                 self.use()
         self.assertEqual(self.pc.starts, before + 1)
         with mock.patch.object(audio_inputs, "NEW_LIST_SEC", 0.0):
@@ -255,8 +274,37 @@ class ChoiceTests(InputCase):
                     self.use()
         self.assertGreaterEqual(self.pc.starts, before + 3)
 
+    def test_another_way_to_open_it_is_found_and_kept(self):
+        self.inputs.choose(SCARLETT)
+        self.pc.broken |= {("MME", SCARLETT), ("DirectSound", SCARLETT)}
+        with mock.patch.object(audio_inputs, "NEW_LIST_SEC", 0.0):
+            for _ in range(3):
+                self.assertEqual(self.use(), SCARLETT)
+        self.assertEqual(self.pc.through, ["WASAPI"] * 3)
+        told = [line for line in self.logs if "does not work" in line]
+        self.assertEqual([line.split(" (Error")[0].split("through ")[1] for line in told], ["MME", "DirectSound"])
+        self.assertIn("Trying WASAPI.", told[1])
+        # Something was plugged in: maybe the first way works now.
+        self.pc.broken.clear()
+        self.pc.plugged.append(WEBCAM)
+        self.use()
+        self.assertEqual(self.pc.through[-1], "MME")
+
+    def test_another_input_starts_with_the_first_way(self):
+        self.pc.broken.add(("MME", SCARLETT))
+        for name, through in ((SCARLETT, "DirectSound"), (HEADSET, "MME"), (DEFAULT, "MME"), (SCARLETT, "DirectSound")):
+            self.inputs.choose(name)
+            self.use()
+            self.assertEqual(self.pc.through[-1], through)
+
+    def test_a_number_of_any_sound_system_is_understood(self):
+        for number, entry in enumerate(self.pc.query_devices()):
+            if entry["hostapi"] < 3 and entry["max_input_channels"]:
+                os.environ["AUDIO_DEVICE_INDEX"] = str(number)
+                self.assertEqual(self.shown(), DEFAULT if entry["name"] == MAPPER else self.pc.known[number][1])
+
     def test_a_new_list_waits_until_the_input_is_closed(self):
-        self.inputs.choose("MME: " + SCARLETT)
+        self.inputs.choose(SCARLETT)
         stop, opened = threading.Event(), []
 
         def listen():
@@ -381,7 +429,7 @@ class ListeningTests(InputCase):
         self.eng.collection = [MIX]
         self.addCleanup(self.stop)
         self.api.refresh_inputs()
-        self.api.select_input("MME: " + SCARLETT)
+        self.api.select_input(SCARLETT)
 
     def make_engine(self, emit):
         self.eng = vinyl_engine.VinylEngine(lambda ev, data: (self.events.append((ev, data)), emit(ev, data)))
@@ -422,13 +470,13 @@ class ListeningTests(InputCase):
         self.pc.quiet.add(HEADSET)
         for following in (False, True):
             with self.subTest(following=following):
-                self.api.select_input("MME: " + SCARLETT)
+                self.api.select_input(SCARLETT)
                 if following:
                     self.eng.lock_release(7, track_index=0)
                 else:
                     self.start(sampled=False)
                 self.wait_for(lambda: self.signal() == "active")
-                self.api.select_input("MME: " + HEADSET)
+                self.api.select_input(HEADSET)
                 self.wait_for(lambda: self.pc.open == [HEADSET])
                 time.sleep(0.2)
                 self.assertEqual(self.signal(), "silent")
@@ -437,7 +485,7 @@ class ListeningTests(InputCase):
         self.pc.block_sec = 0.2  # A sample takes 4 s: the change has to come in the middle of it.
         self.start(sampled=False)
         self.wait_for(lambda: self.pc.open == [SCARLETT])
-        self.api.select_input("MME: " + HEADSET)
+        self.api.select_input(HEADSET)
         self.wait_for(lambda: self.pc.open == [HEADSET], 1)
         self.assertEqual(self.pc.used, [SCARLETT, HEADSET])
         self.assertEqual(self.logs("Too quiet"), [])
@@ -448,7 +496,7 @@ class ListeningTests(InputCase):
             self.start()
             time.sleep(0.2)
             self.assertEqual((self.pc.used, self.pc.open), ([SCARLETT], []))
-            self.api.select_input("MME: " + HEADSET)
+            self.api.select_input(HEADSET)
             self.wait_for(lambda: self.pc.used == [SCARLETT, HEADSET], 1)
             self.wait_for(lambda: len(self.logs("Captured")) == 2)
             self.pc.plugged.append(WEBCAM)  # The page gets the new list without a click on Refresh.
@@ -464,7 +512,7 @@ class ListeningTests(InputCase):
         result = self.api.refresh_inputs()
         self.assertEqual(self.pc.starts, before + 1)
         self.assertIn(WEBCAM, str(result["items"]))
-        self.assertEqual(result["selected"], "MME: " + SCARLETT)
+        self.assertEqual(result["selected"], SCARLETT)
         self.assertEqual(self.logs("refreshed")[-1], "[Audio] Devices refreshed: 4 inputs found.")
         self.wait_for(lambda: self.pc.open == [SCARLETT])
         self.assertEqual(set(self.pc.used), {SCARLETT})
@@ -481,7 +529,7 @@ class ListeningTests(InputCase):
         self.wait_for(lambda: self.logs("Captured"))
         self.assertEqual(self.signal(), "active")
         self.assertEqual(set(self.pc.used), {SCARLETT})
-        self.assertEqual([d["selected"] for ev, d in self.events if ev == "inputs"][-1], "MME: " + SCARLETT)
+        self.assertEqual([d["selected"] for ev, d in self.events if ev == "inputs"][-1], SCARLETT)
         self.assertFalse([i for i in self.api.get_state()["inputs"]["items"] if i.get("missing")])
 
     def test_unplugging_in_the_middle_is_noticed_and_recovers(self):
@@ -489,7 +537,8 @@ class ListeningTests(InputCase):
         self.start()
         self.wait_for(lambda: self.pc.open)
         self.pc.plugged.remove(SCARLETT)
-        self.wait_for(lambda: self.logs("no sound data") and self.logs("is not connected"))
+        self.wait_for(lambda: self.logs("is not connected"))
+        self.assertEqual(self.logs("does not work"), [])  # It is only unplugged.
         self.assertEqual((self.signal(), self.eng.status), ("none", "listening"))
         captured = len(self.logs("Captured"))
         self.pc.plugged.insert(0, SCARLETT)
@@ -501,10 +550,10 @@ class ListeningTests(InputCase):
         self.start(sampled=False)
         self.wait_for(lambda: self.signal() == "none")
         time.sleep(0.5)
-        self.assertEqual(len(self.logs("does not work")), 1)
+        self.assertEqual((len(self.logs("[!]")), len(self.logs("Trying"))), (1, 2))
         self.assertEqual(len(self.logs("Sampling")), 1)
         self.assertEqual(self.eng.status, "listening")
-        self.api.select_input("MME: " + HEADSET)
+        self.api.select_input(HEADSET)
         self.wait_for(lambda: self.signal() == "active")
 
     def test_no_pause_between_samples_is_no_reason_to_hurry(self):
@@ -517,11 +566,26 @@ class ListeningTests(InputCase):
             self.start(sampled=False)
             time.sleep(0.55)
             self.stop()
-        self.assertLessEqual(len(tries), 7)
+        self.assertLessEqual(len(tries), 7 * 3)  # Three ways to open it each time.
+
+    def test_another_way_is_tried_without_a_pause(self):
+        self.pc.broken.add(("MME", SCARLETT))
+        with mock.patch.object(vg, "LISTEN_INTERVAL_SEC", 10**6):  # Without a reason, this pause does not end.
+            self.start()
+        self.assertEqual(self.pc.through, ["DirectSound"])
+
+    def test_an_input_that_is_silent_one_way_is_opened_another_way(self):
+        self.pc.mute.add(("MME", SCARLETT))
+        self.start(sampled=False)
+        self.wait_for(lambda: self.signal() == "none")
+        self.wait_for(lambda: len(self.logs("Captured")) >= 3)
+        self.assertEqual(self.signal(), "active")
+        self.assertEqual(self.pc.through[:3], ["MME", "DirectSound", "DirectSound"])
+        self.assertEqual((len(self.logs("[!]")), len(self.logs("Trying DirectSound"))), (0, 1))
 
     def test_an_unknown_input_changes_nothing(self):
-        self.assertFalse(self.api.select_input("MME: Nothing")["ok"])
-        self.assertEqual(self.saved(), "MME: " + SCARLETT)
+        self.assertFalse(self.api.select_input("Nothing")["ok"])
+        self.assertEqual(self.saved(), SCARLETT)
         self.assertEqual(self.events[-1][0], "inputs")  # The page shows the real choice again.
 
     def follow(self):
@@ -533,7 +597,7 @@ class ListeningTests(InputCase):
     def test_following_goes_on_with_another_input(self):
         self.follow()
         clock, take = self.eng._follow, self.eng._take
-        self.api.select_input("MME: " + HEADSET)
+        self.api.select_input(HEADSET)
         self.wait_for(lambda: self.pc.open == [HEADSET])
         self.assertIs(self.eng._follow, clock)
         self.wait_for(lambda: self.eng._take is not take)  # There is a gap in it.
@@ -544,12 +608,20 @@ class ListeningTests(InputCase):
         self.wait_for(lambda: self.pc.open == [HEADSET])
         self.assertIs(self.eng._follow, clock)
 
+    def test_following_goes_on_when_the_input_is_opened_another_way(self):
+        self.follow()
+        clock = self.eng._follow
+        self.pc.mute.add(("MME", SCARLETT))
+        self.wait_for(lambda: self.pc.through[-1] == "DirectSound" and self.signal() == "active")
+        self.assertIs(self.eng._follow, clock)
+        self.assertEqual(self.logs("Following is off"), [])
+
     def test_following_ends_when_the_input_is_gone_and_listening_goes_on(self):
         self.follow()
         self.pc.plugged.remove(SCARLETT)
         self.wait_for(lambda: self.logs("is not connected"))
         self.assertIsNone(self.eng._follow)
-        self.assertEqual((len(self.logs("no sound data")), len(self.logs("Following is off"))), (1, 1))
+        self.assertEqual((len(self.logs("does not work")), len(self.logs("Following is off"))), (0, 1))
         self.assertEqual((self.signal(), self.eng.status), ("none", "listening"))
         self.pc.plugged.append(SCARLETT)
         self.wait_for(lambda: self.logs("Captured"))

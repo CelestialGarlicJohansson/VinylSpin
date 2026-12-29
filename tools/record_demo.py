@@ -99,7 +99,7 @@ BACKEND = """
   const ok = () => ({ ok: true });
   const setStatus = s => { status = s; emit('status', { state: s }); emit('services', services()); return ok(); };
   window.pywebview = { api: {
-    ready: () => ({ inputs: { items: [{ id: '2', label: '[2] Line In (USB Audio) (MME, 2ch)', group: 'Line-In' }], selected: '2' },
+    ready: () => ({ inputs: { items: [{ id: '2', label: 'Line In (USB Audio)', group: 'Line-In' }], selected: '2' },
       status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }],
       medium: localStorage.getItem('demo.medium') || 'vinyl', off_collection: null, services: services(), tracklist: null, now: null, sync: { running: false },
       missing_count: 0, skin: '', show_guide: false, log: [] }),
