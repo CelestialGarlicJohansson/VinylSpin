@@ -123,7 +123,8 @@ class VinylApi:
     # ---- audio / listening ----------------------------------------------------------------------
     def refresh_inputs(self) -> dict:
         result = self._engine.list_inputs(rescan=True)
-        self._engine.log(f"[Audio] Devices refreshed: {len(result['items'])} inputs found.")
+        found = sum(not i.get("missing") for i in result["items"])
+        self._engine.log(f"[Audio] Devices refreshed: {found} inputs found.")
         return result
 
     def select_input(self, dev_id) -> dict:
@@ -141,8 +142,8 @@ class VinylApi:
     def sample_now(self) -> dict:
         return self._engine.sample_now()
 
-    def get_level(self) -> float:
-        """Current input level in dBFS (-120 = flat/idle); polled ~20x/s while listening."""
+    def get_level(self) -> dict:
+        """{db: input level in dBFS (-120 = flat/idle), signal: active|silent|none|idle}; polled ~20x/s while listening."""
         return self._engine.get_level()
 
     def sync_discogs(self) -> dict:

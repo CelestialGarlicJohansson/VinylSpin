@@ -103,7 +103,10 @@ BACKEND = """
       status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }],
       medium: localStorage.getItem('demo.medium') || 'vinyl', off_collection: null, services: services(), tracklist: null, now: null, sync: { running: false },
       missing_count: 0, skin: '', show_guide: false, log: [] }),
-    get_level: () => { const t = Date.now() / 1000; return status === 'listening' ? -21 + 5 * Math.sin(t * 9) + 4 * Math.sin(t * 23.7) + 3 * Math.sin(t * 51.3) : -120; },
+    get_level: () => {
+      const t = Date.now() / 1000, on = status === 'listening';
+      return { db: on ? -21 + 5 * Math.sin(t * 9) + 4 * Math.sin(t * 23.7) + 3 * Math.sin(t * 51.3) : -120, signal: on ? 'active' : 'idle' };
+    },
     search_collection: q => q ? [{ id: 9, artist: album.artist, title: album.title, year: album.year, format: 'CD, Mixed' }] : [],
     preview_release: () => album,
     lock_release: () => {

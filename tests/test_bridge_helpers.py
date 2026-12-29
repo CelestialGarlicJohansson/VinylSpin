@@ -12,30 +12,55 @@ import engine_helpers as eh  # noqa: E402
 
 class InputGroupingTests(unittest.TestCase):
     DEVICES = [
-        (2, "[2] Line In (Behringer UCA202) (MME, 2ch)"),
-        (1, "[1] Microphone Array (Realtek) (MME, 2ch)"),
-        (4, "[4] USB Audio CODEC (MME, 2ch)"),
+        (2, "[2] Line In (Behringer UCA202) (MME, 2ch)", "MME: Line In (Behringer UCA202)"),
+        (1, "[1] Microphone Array (Realtek) (MME, 2ch)", "MME: Microphone Array (Realtek)"),
+        (4, "[4] USB Audio CODEC (MME, 2ch)", "MME: USB Audio CODEC"),
     ]
 
+    @staticmethod
+    def rows(*names):
+        return eh.group_inputs([(i, f"[{i}] {name}", name) for i, name in enumerate(names)])
+
+    def found(self, saved, *names):
+        row = eh.find_input(self.rows(*names), saved)
+        return row and row["index"]
+
     def test_groups_line_in_and_microphone(self):
-        by_id = {r["id"]: r["group"] for r in eh.group_inputs(self.DEVICES)}
-        self.assertEqual(by_id["2"], "Line-In")
-        self.assertEqual(by_id["1"], "Microphone")
+        by_number = {r["index"]: r["group"] for r in eh.group_inputs(self.DEVICES)}
+        self.assertEqual(by_number, {2: "Line-In", 1: "Microphone", 4: "Line-In"})
 
-    def test_saved_device_wins_when_present(self):
-        self.assertEqual(eh.choose_input(eh.group_inputs(self.DEVICES), "1"), "1")
-
-    def test_missing_saved_device_falls_back_to_uca202(self):
+    def test_a_saved_input_is_found_by_name(self):
         rows = eh.group_inputs(self.DEVICES)
-        self.assertEqual(eh.choose_input(rows, "99"), "2")
-        self.assertEqual(eh.choose_input(rows, ""), "2")
+        self.assertEqual(eh.find_input(rows, "MME: Microphone Array (Realtek)")["index"], 1)
+
+    def test_a_saved_input_that_is_gone_is_not_replaced_by_another(self):
+        self.assertIsNone(eh.find_input(eh.group_inputs(self.DEVICES), "MME: Line (Scarlett)"))
+        self.assertIsNone(eh.find_input([], "MME: Line (Scarlett)"))
+
+    def test_inputs_with_the_same_name_are_told_apart(self):
+        ids = [r["id"] for r in self.rows("MME: Line (Mixer)", "MME: Line (Mixer)", "MME: Mic", "MME: Line (Mixer)")]
+        self.assertEqual(ids, ["MME: Line (Mixer)", "MME: Line (Mixer) #2", "MME: Mic", "MME: Line (Mixer) #3"])
+
+    def test_the_same_input_in_another_usb_port(self):
+        old, new = "Windows WASAPI: Line (USB Audio CODEC )", "Windows WASAPI: Line (3- USB Audio CODEC )"
+        self.assertEqual(self.found(old, "Windows WASAPI: Mic", new), 1)
+        self.assertEqual(self.found(new, "Windows WASAPI: Mic", old), 1)
+        self.assertIsNone(self.found(old, "MME: Line (3- USB Audio CODEC )"))
+        # MME cuts names to 31 characters, so with the number in it the end is gone.
+        full, cut = "MME: Microphone (USB Audio CODEC )", "MME: Microphone (2- USB Audio CODEC"
+        self.assertEqual(self.found(full, "MME: Microphone (USB Webcam)", cut), 1)
+        self.assertEqual(self.found(cut, "MME: Microphone (USB Webcam)", full), 1)
+        # Two could be the one: better none than the wrong one.
+        self.assertIsNone(self.found(old, "Windows WASAPI: Line (2- USB Audio CODEC )", new))
+
+    def test_until_the_user_chooses_the_uca202_is_used(self):
+        self.assertEqual(eh.choose_input(eh.group_inputs(self.DEVICES))["index"], 2)
 
     def test_no_devices(self):
-        self.assertEqual(eh.choose_input([], "3"), "")
+        self.assertIsNone(eh.choose_input([]))
 
     def test_without_uca202_prefers_first_line_in(self):
-        rows = eh.group_inputs([(1, "[1] Microphone (MME)"), (5, "[5] Line In (Realtek)")])
-        self.assertEqual(eh.choose_input(rows, ""), "5")
+        self.assertEqual(eh.choose_input(self.rows("MME: Microphone", "MME: Line In (Realtek)"))["index"], 1)
 
 
 class TracklistPayloadTests(unittest.TestCase):

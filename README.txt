@@ -18,14 +18,23 @@
      your own Last.fm developer credentials, enter all three fields to scrobble
      directly to Last.fm alongside ListenBrainz. Otherwise, leave them blank.
 
-4. DISCORD RICH PRESENCE
-   Keep Discord open on the same Windows user account (not running as Administrator)
-   so VinylSpin can connect to Discord RPC automatically.
+4. DISCORD RICH PRESENCE (OPTIONAL)
+   VinylSpin works without Discord. If Discord is open on the same Windows user account
+   (not running as Administrator), VinylSpin connects to it automatically and shows what
+   you are playing. You can open or close Discord at any time.
 
 5. AUDIO INPUT
    Select your microphone or turntable line-in under "Audio Input", then click
    "Start Listening". That is all most music needs: VinylSpin finds the album and
    scrobbles every track by itself. Sections 5a and 5b are for when it needs a hand.
+
+   If your input is not in the list, connect it and click "Refresh". You can also change
+   the input while listening. "Signal" above the level meter shows what arrives:
+   - Active: VinylSpin hears sound.
+   - Silent: the input works, but nothing is playing or the wrong input is selected.
+   - No input: it is unplugged, used by another program, or blocked by Windows. The
+     status log at the bottom says more. If it is connected, try another entry with the
+     same name: Windows lists each input several times (MME, WASAPI, DirectSound).
 
    Under the album art, choose what you are playing: Vinyl, CD, or Cassette. This sets
    the label shown on Discord and picks the right copy if you own an album in more than

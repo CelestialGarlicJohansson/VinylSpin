@@ -26,11 +26,9 @@ import vinyl_gui as vg
 from engine_helpers import (
     app_format_text,
     build_tracklist,
-    choose_input,
     classify_log,
     find_locked_track,
     find_track_index,
-    group_inputs,
     pending_message,
     pressing_text,
     recognized_by_text,
@@ -39,11 +37,15 @@ from engine_helpers import (
 )
 from album_follow import NEAR_CHANGE_SEC, AlbumClock, parse_length
 from album_prints import AlbumPrints, Found, Take, resample
+from audio_inputs import AudioInputs
+from discord_link import DiscordLink
 from off_collection import HeardTrack, OffCollectionState, OffRecord, off_track_key, same_artist
 from vinyl_session import SessionState, observe_detection
 
 LEVEL_STALE_SEC = 0.4  # A level older than this means no capture is running: the meter reads flat.
 FLAT_DB = -120.0
+SILENCE_DB = 20 * math.log10(vg.SILENCE_RMS_THRESHOLD)
+SILENT_BLOCKS = 60  # The page says "Silent" after 3 s of sound data without sound. Pauses between samples do not count.
 DISC_CHANGE_SILENCE_SEC = 20.0  # Two silent samples in a row: the record was probably changed or flipped.
 FOLLOW_CHECK_SEC = 30.0  # While following, ask Shazam this often whether the disc is still where we think it is.
 FOLLOW_TOLERANCE_SEC = 45.0  # Tracks of a mix overlap: the neighbour this close to a change proves nothing.
@@ -55,7 +57,6 @@ LEARNED_TOLERANCE_SEC = 4.0  # A learned track that starts this close to where t
 LEARN_LATE_SEC = 8.0  # A track is learned only if at most this much of its start was missed...
 LEARN_MISSING_SEC = 12.0  # ...and this much of its end.
 LEARN_MAX_SEC = 25 * 60  # Longer tracks would take too much memory.
-CAPTURE_STALL_SEC = 10.0  # No audio blocks for this long: the input device is gone.
 MIX_TRACKS = 6  # Latest unowned tracks compared to work out which mix or compilation is playing.
 
 
@@ -76,7 +77,7 @@ class VinylEngine:
         self._rpc_queue: list[dict] = []
         self._rpc_queue_lock = threading.Lock()
         self._presence: dict | None = None  # Latest Discord activity, so it can be restored after Stop/Start.
-        self._presence_active = False  # Discord currently shows an activity from this app.
+        self._presence_active = False  # Discord shows an activity from this app, or will once it is connected.
         self._quiet_since: float | None = None
         self._disc_changed = False  # A long silence since the last confirmed track.
         # Tracklists found on Discogs for albums that are not in the collection, by off-collection record id.
@@ -91,6 +92,10 @@ class VinylEngine:
         self._spin: dict | None = None  # What _presence describes, so it can be relabeled for another format.
         self._level_db = FLAT_DB
         self._level_ts = 0.0
+        self._quiet_blocks = SILENT_BLOCKS  # Blocks of sound data since the last one with sound...
+        self._signal_from = ""  # ...from this input.
+        self.inputs = AudioInputs(self.log, self._publish_inputs)
+        self._input_fault = ""  # Why no sound data arrives, as last logged. Empty while it does.
         # Albums learned while they were followed.
         self.prints = AlbumPrints(vg.ALBUM_PRINTS_DIR or vg.DEFAULT_PRINTS_DIR, picked=bool(vg.ALBUM_PRINTS_DIR))
         self._prints_available = True  # What the user was last told about that folder.
@@ -138,11 +143,16 @@ class VinylEngine:
     def on_level(self, db: float) -> None:
         self._level_db = float(db)
         self._level_ts = time.monotonic()
+        self._quiet_blocks = 0 if db >= SILENCE_DB else self._quiet_blocks + 1
+        self._input_fault = ""
 
-    def get_level(self) -> float:
-        if not self.is_listening() or time.monotonic() - self._level_ts > LEVEL_STALE_SEC:
-            return FLAT_DB
-        return self._level_db
+    def get_level(self) -> dict:
+        """The level in dBFS, and what arrives from the input: "active", "silent", "none" (it fails), or "idle"."""
+        if not self.is_listening():
+            return {"db": FLAT_DB, "signal": "idle"}
+        fresh = time.monotonic() - self._level_ts <= LEVEL_STALE_SEC
+        signal = "none" if self._input_fault else "active" if self._quiet_blocks < SILENT_BLOCKS else "silent"
+        return {"db": self._level_db if fresh else FLAT_DB, "signal": signal}
 
     # ---- services / config ----------------------------------------------------------------------
     def services(self) -> dict:
@@ -179,40 +189,62 @@ class VinylEngine:
         self._check_prints_folder()
 
     # ---- audio inputs ---------------------------------------------------------------------------
-    def _persist_device(self, idx: str) -> None:
-        os.environ["AUDIO_DEVICE_INDEX"] = idx
-        set_key(str(vg.ENV_PATH), "AUDIO_DEVICE_INDEX", idx)
-
     def list_inputs(self, rescan: bool = False) -> dict:
-        if rescan and not self.is_listening():
-            try:  # PortAudio caches the device list; re-init so a freshly plugged-in UCA202 shows up.
-                vg.sd._terminate()
-                vg.sd._initialize()
-            except Exception as e:  # noqa: BLE001
-                self.log(f"[Audio] Could not rescan devices: {e}")
-        try:
-            items = group_inputs(vg.get_input_devices())
-        except Exception as e:  # noqa: BLE001
-            self.log(f"[Audio] Could not list input devices: {e}")
-            items = []
-        saved = os.getenv("AUDIO_DEVICE_INDEX", "").strip()
-        selected = choose_input(items, saved)
-        if selected and selected != saved:
-            self._persist_device(selected)
-        return {"items": items, "selected": selected}
+        """The inputs and the chosen one. ``rescan`` looks for new ones, also while listening."""
+        if rescan:
+            self.inputs.rescan()
+            if self._input_fault:
+                self.wake_event.set()  # Try again now, not after the pause.
+        return self.inputs.state()
+
+    def _publish_inputs(self) -> None:
+        self.emit("inputs", self.inputs.state())
 
     def select_input(self, dev_id: str) -> dict:
-        dev_id = str(dev_id or "").strip()
-        row = next((i for i in self.list_inputs()["items"] if i["id"] == dev_id), None)
+        """The listen loop notices a change by itself and goes on with the new input."""
+        was_missing = any(i.get("missing") for i in self.inputs.state()["items"])
+        row = self.inputs.choose(str(dev_id or "").strip())
+        if row is None or was_missing:
+            self._publish_inputs()  # The page still lists an input that is not there.
         if row is None:
             return {"ok": False, "error": "Unknown input device."}
-        self._persist_device(dev_id)
         self.log(f"[Audio] Selected input: {row['label']}")
         return {"ok": True}
 
-    def selected_device_index(self) -> int | None:
-        saved = os.getenv("AUDIO_DEVICE_INDEX", "").strip()
-        return int(saved) if saved.isdigit() else None
+    def _input_failed(self, error: vg.InputError) -> None:
+        """Say why nothing can be heard, once. Listening goes on, and tries again after the usual pause."""
+        self._quiet_blocks = SILENT_BLOCKS  # What was heard before says nothing about the input once it is back.
+        if str(error) != self._input_fault:
+            self._input_fault = str(error)
+            self.log(f"[!] {error}")
+
+    def _signal_starts(self, row: dict) -> None:
+        """Another input counts as silent until it sends sound, whatever came from the one before."""
+        if row["id"] != self._signal_from:
+            self._signal_from, self._quiet_blocks = row["id"], SILENT_BLOCKS
+
+    def _record_sample(self) -> tuple | None:
+        """(WAV, samples) of one sample. (None, None) if it is silent or the input fails. None if it was cut short,
+        because another input was chosen or somebody looks for new ones. Runs in a thread of its own."""
+        try:
+            with self.inputs.use() as row:
+                self._signal_starts(row)
+                if not self._input_fault:
+                    self.log(f"[Audio] Sampling {vg.RECORD_SECONDS}s snippet...")
+                wav_path, samples, _rms_db, _peak_db = vg.record_audio_snippet(
+                    row["index"],
+                    vg.RECORD_SECONDS,
+                    44100,
+                    self.log,
+                    self.on_level,  # UI-only: feeds the live meter.
+                    lambda: self.stop_event.is_set() or self._follow is not None or self.inputs.interrupted(),
+                )
+        except vg.InputError as e:
+            self._input_failed(e)
+            return None, None
+        if wav_path is None and self.inputs.interrupted():
+            return None
+        return wav_path, samples
 
     # ---- media format (what is playing: vinyl, CD, cassette) --------------------------------------
     def _store_medium(self, key: str) -> None:
@@ -692,8 +724,20 @@ class VinylEngine:
             self._note(f"[Recognize] Shazam heard '{detected['artist']} - {detected['title']}' ({detected['album']}).")
         return detected
 
-    async def _follow_album(self, rpc, shazam, dev_idx: int | None) -> None:
+    async def _follow_album(self, rpc, shazam) -> None:
         """Listen without gaps while an album is followed. Returns when following ends."""
+        self.log("[Follow] Following the album. Double-click a track to correct it.")
+        while not self.stop_event.is_set() and self._follow is not None:
+            try:
+                await self._follow_sound(rpc, shazam)
+            except vg.InputError as e:
+                self._input_failed(e)
+                self.log("[Follow] Following is off.")
+                self._stop_follow()
+            self._take = None  # Another input was opened, so there is a gap in the sound of this track.
+
+    async def _follow_sound(self, rpc, shazam) -> None:
+        """The work of _follow_album, until following ends or the input has to be opened again."""
         blocks: collections.deque = collections.deque()
         recent: collections.deque = collections.deque()  # The last RECORD_SECONDS of audio, for the checks.
         recent_len = 0
@@ -703,10 +747,10 @@ class VinylEngine:
         asked: asyncio.Task | None = None
         checked: tuple = ()  # (clock, its snippet, when that started, is it within one learned track, ask Shazam too)
         question: tuple = ()  # (clock, when Shazam was asked, is it within one learned track)
-        self.log("[Follow] Following the album. Double-click a track to correct it.")
         try:
-            with vg.open_capture(dev_idx, blocks.append, self.on_level):
-                while not self.stop_event.is_set() and self._follow is not None:
+            with self.inputs.use() as row, vg.open_capture(row["index"], blocks.append, self.on_level):
+                self._signal_starts(row)
+                while not self.stop_event.is_set() and self._follow is not None and not self.inputs.interrupted():
                     await asyncio.sleep(0.25)
                     now = time.time()
                     clock = self._follow
@@ -723,9 +767,8 @@ class VinylEngine:
                         recent_len += audio.size
                         while recent_len - recent[0].size >= vg.RECORD_SECONDS * 44100:
                             recent_len -= recent.popleft().size
-                    elif now - last_block > CAPTURE_STALL_SEC:
-                        self.log("[Audio] The audio input stopped sending sound. Following is off.")
-                        self._stop_follow()
+                    elif now - last_block > vg.CAPTURE_STALL_SEC:
+                        raise vg.InputError("it sends no sound data any more")
                     if await self._flush_queued_rpc(rpc):
                         self._presence_active = True
 
@@ -1456,10 +1499,10 @@ class VinylEngine:
             return {"ok": False, "error": "Already listening (or still stopping)."}
         self.stop_event.clear()
         self.wake_event.clear()
+        self.inputs.expire()
+        self._input_fault, self._quiet_blocks = "", SILENT_BLOCKS
         self._set_status("listening")
-        self.worker_thread = threading.Thread(
-            target=self._run_async_worker, args=(self.selected_device_index(),), daemon=True
-        )
+        self.worker_thread = threading.Thread(target=self._run_async_worker, daemon=True)
         self.worker_thread.start()
         return {"ok": True}
 
@@ -1484,25 +1527,22 @@ class VinylEngine:
         self.stop_event.set()
         self.wake_event.set()
 
-    def _run_async_worker(self, dev_idx: int | None) -> None:
-        asyncio.run(self._listen_loop(dev_idx))
+    def _run_async_worker(self) -> None:
+        asyncio.run(self._listen_loop())
 
     # ---- the detection state machine (moved verbatim from VinylScrobblerGUI._listen_loop) -------
-    async def _listen_loop(self, dev_idx: int | None) -> None:
+    async def _listen_loop(self) -> None:
         shazam = Shazam()
-        rpc = None
+        rpc = DiscordLink(
+            lambda: vg.connect_discord_rpc(vg.DISCORD_APP_ID, log_fn=self.log), self.log, self._set_discord
+        )
         last_detected_ts = 0.0
         self._presence_active = False
         self.session.drop_pending()  # The confirmed track survives Stop/Start: no duplicate scrobble.
         self._sample_forced = False
 
         try:
-            try:
-                rpc = await vg.connect_discord_rpc(vg.DISCORD_APP_ID, log_fn=self.log)
-            except Exception:
-                self._set_discord("error")
-                raise
-            self._set_discord("active")
+            await rpc.start()  # Never fails: without Discord, listening goes on.
             # Under a picker lock a known track may never be recognized again, so restore Discord right away.
             # Without a lock it is restored once the track is heard (the record may have been changed).
             if self.session.hard_lock and self._presence and not self._rpc_queue:
@@ -1514,22 +1554,16 @@ class VinylEngine:
                     last_detected_ts = time.time()
 
                 if self._follow is not None:
-                    await self._follow_album(rpc, shazam, dev_idx)
+                    await self._follow_album(rpc, shazam)
                     last_detected_ts = time.time()
                     self._quiet_since = self._sound_since = None
                     continue
 
                 self._sample_forced = False
-                self.log(f"[Audio] Sampling {vg.RECORD_SECONDS}s snippet...")
-                wav_path, samples, _capture_db, _ = await asyncio.to_thread(
-                    vg.record_audio_snippet,
-                    dev_idx,
-                    vg.RECORD_SECONDS,
-                    44100,
-                    self.log,
-                    self.on_level,  # UI-only: feeds the live meter.
-                    lambda: self.stop_event.is_set() or self._follow is not None,
-                )
+                sample = await asyncio.to_thread(self._record_sample)
+                if sample is None:
+                    continue
+                wav_path, samples = sample
                 sampled_at = time.time()
                 if self.stop_event.is_set():
                     if wav_path and os.path.exists(wav_path):
@@ -1654,7 +1688,7 @@ class VinylEngine:
                     if still_playing and not self._presence_active and self._presence:
                         await rpc.update(**self._presence)
                         self._presence_active = True
-                        self.log(f"[Discord] Still spinning '{resolved_track}'; presence restored, not scrobbled again.")
+                        self.log(f"[Session] Still spinning '{resolved_track}'; not scrobbled again.")
 
                     # Side effects (missing-record log, tracklist/lock, Discord, scrobble) run only
                     # for a confirmed detection that differs from the last confirmed track.
@@ -1706,12 +1740,15 @@ class VinylEngine:
                         self._presence_active = False
                         self.off_collection.end_approvals()
                         self._forget_spin()
-                        self.log("[Discord] Cleared presence due to inactivity.")
+                        self.log("[Session] Cleared the last track due to inactivity.")
 
                 self.wake_event.clear()
-                for _ in range(vg.LISTEN_INTERVAL_SEC):
+                pause = vg.LISTEN_INTERVAL_SEC or (1 if self._input_fault else 0)  # A broken input fails at once.
+                for _ in range(pause):
                     if self.stop_event.is_set() or self.wake_event.is_set():
                         break
+                    if self.inputs.interrupted() or self.inputs.changed():
+                        break  # Another input was chosen, or something was plugged in.
                     if await self._flush_queued_rpc(rpc):
                         self._presence_active = True
                     await asyncio.sleep(1)
@@ -1719,13 +1756,9 @@ class VinylEngine:
         except Exception as e:
             self.log(f"[Error] {e}")
         finally:
-            if rpc is not None:
-                try:
-                    if self._presence_active:
-                        await rpc.clear()
-                    await rpc.close()
-                except Exception:
-                    pass
+            if self._presence_active:
+                await rpc.clear()
+            await rpc.close()
             self._stop_follow()
             self._presence_active = False
             self._level_db = FLAT_DB  # Meter goes flat when idle.

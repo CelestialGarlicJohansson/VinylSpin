@@ -131,6 +131,7 @@ class LearningTests(unittest.TestCase):
         """The app starts: nothing is known except what is on disk."""
         self.events = []
         self.eng = vinyl_engine.VinylEngine(lambda ev, data: self.events.append((ev, data)))
+        self.eng.inputs = mock.MagicMock(**{"interrupted.return_value": False, "changed.return_value": False})
         self.eng.collection = list(collection) or [album()]
         self.sent.clear()
         vg.RECENT_SCROBBLES_FILE.unlink(missing_ok=True)
@@ -158,7 +159,7 @@ class LearningTests(unittest.TestCase):
         self.eng.worker_thread = mock.Mock(is_alive=lambda: True)
         while self.todo and self.todo[0][0] <= 0:
             self.todo.pop(0)[1]()
-        asyncio.run(self.eng._listen_loop(None))
+        asyncio.run(self.eng._listen_loop())
         self.assertEqual([m for m in self.logs() if "[Error]" in m], [])
 
     def logs(self):

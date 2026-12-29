@@ -43,7 +43,7 @@ class FakeEngine:
         pass
 
     def get_level(self):
-        return -25.0
+        return {"db": -25.0, "signal": "active"}
 
     def shutdown(self):
         pass

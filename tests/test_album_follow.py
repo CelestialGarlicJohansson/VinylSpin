@@ -443,6 +443,7 @@ class EngineTests(unittest.TestCase):
         async def fake_connect(*_a, **_k):
             return rpc
 
+        self.eng.inputs = mock.MagicMock(**{"interrupted.return_value": False, "changed.return_value": False})
         self.eng.lock_release(3353, track_index=0)
         with mock.patch.object(vg, "open_capture", fake_capture), mock.patch.object(
             vinyl_engine.asyncio, "sleep", fake_sleep
@@ -451,7 +452,7 @@ class EngineTests(unittest.TestCase):
         ), mock.patch.object(vg, "connect_discord_rpc", fake_connect), mock.patch.object(
             vinyl_engine.Shazam, "__init__", lambda self, *a, **k: None
         ):
-            asyncio.run(self.eng._listen_loop(None))
+            asyncio.run(self.eng._listen_loop())
         logs = [d["message"] for ev, d in self.events if ev == "log"]
         self.assertEqual([m for m in logs if "[Error]" in m], [])
         self.assertEqual([s[1:] for s in self.sent], [("Intro: Precautionary Procedure", 0), ("The Beckoning", 40)])

@@ -10,6 +10,7 @@ os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_engine_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np  # noqa: E402
+from pypresence.exceptions import DiscordNotFound, PipeClosed  # noqa: E402
 
 import vinyl_engine  # noqa: E402
 import vinyl_gui as vg  # noqa: E402
@@ -19,7 +20,7 @@ class EngineMeterTests(unittest.TestCase):
     def test_meter_is_flat_when_not_listening(self):
         eng = vinyl_engine.VinylEngine(lambda *_: None)
         eng.on_level(-20.0)
-        self.assertEqual(eng.get_level(), vinyl_engine.FLAT_DB)
+        self.assertEqual(eng.get_level(), {"db": vinyl_engine.FLAT_DB, "signal": "idle"})
 
     def test_meter_reads_level_while_listening_then_goes_stale(self):
         eng = vinyl_engine.VinylEngine(lambda *_: None)
@@ -27,9 +28,27 @@ class EngineMeterTests(unittest.TestCase):
         thread.is_alive.return_value = True
         eng.worker_thread = thread
         eng.on_level(-20.0)
-        self.assertEqual(eng.get_level(), -20.0)
+        self.assertEqual(eng.get_level()["db"], -20.0)
         eng._level_ts -= 5
-        self.assertEqual(eng.get_level(), vinyl_engine.FLAT_DB)
+        self.assertEqual(eng.get_level()["db"], vinyl_engine.FLAT_DB)
+
+    def test_signal_says_what_arrives_not_that_listening_is_on(self):
+        eng = vinyl_engine.VinylEngine(lambda *_: None)
+        eng.worker_thread = mock.Mock(is_alive=lambda: True)
+        self.assertEqual(eng.get_level()["signal"], "silent")  # Nothing has arrived yet.
+        eng.on_level(-30.0)
+        for _ in range(59):  # Just under 3 s, as between two songs.
+            eng.on_level(-70.0)
+        self.assertEqual(eng.get_level()["signal"], "active")
+        eng.on_level(-70.0)
+        self.assertEqual(eng.get_level()["signal"], "silent")
+        eng.on_level(-30.0)
+        eng._level_ts -= 15  # The pause between two samples says nothing about the sound.
+        self.assertEqual(eng.get_level()["signal"], "active")
+        eng._input_failed(vg.InputError("unplugged"))
+        self.assertEqual(eng.get_level()["signal"], "none")
+        eng.on_level(-70.0)  # Sound data arrives again.
+        self.assertEqual(eng.get_level()["signal"], "silent")
 
     def test_emit_swallows_a_broken_page(self):
         def boom(*_):
@@ -258,21 +277,24 @@ class PickerLockTests(unittest.TestCase):
         self.assertIsNone(self.eng.locked_release())
 
 
-class RestartDedupTests(unittest.TestCase):
-    """Stop then Start Listening during a song must not scrobble it again.
+class ListenLoopCase(unittest.TestCase):
+    """Runs the real _listen_loop with a scripted recognizer.
 
-    Runs the real _listen_loop with a scripted recognizer. The timed cooldown is off, so only the
-    session state can block a duplicate.
+    The timed cooldown is off, so only the session state can block a duplicate.
     """
 
     def setUp(self):
         self.rpc = mock.AsyncMock()
+        self.discord_running = True
         self.script: list = []
         self.events: list[tuple[str, dict]] = []
         self.eng = vinyl_engine.VinylEngine(lambda ev, data: self.events.append((ev, data)))
+        self.eng.inputs = mock.MagicMock(**{"interrupted.return_value": False, "changed.return_value": False})
         self.eng.collection = [dict(HALL_NASH)]
 
         async def fake_connect(*_a, **_k):
+            if not self.discord_running:
+                raise DiscordNotFound()
             return self.rpc
 
         async def fake_identify(*_a, **_k):
@@ -310,13 +332,17 @@ class RestartDedupTests(unittest.TestCase):
         self.script = list(titles)
         self.eng.stop_event.clear()
         self.eng.wake_event.clear()
-        asyncio.run(self.eng._listen_loop(None))
+        asyncio.run(self.eng._listen_loop())
         errors = [d["message"] for ev, d in self.events if ev == "log" and "[Error]" in d["message"]]
         self.assertEqual(errors, [])
 
     def _scrobbled(self):
         self.assertEqual(self.lastfm.call_count, self.listenbrainz.call_count)
         return [c.args[1] for c in self.lastfm.call_args_list]
+
+
+class RestartDedupTests(ListenLoopCase):
+    """Stop then Start Listening during a song must not scrobble it again."""
 
     def test_restart_on_the_same_track_scrobbles_once_and_restores_discord(self):
         self._listen("Dinner Plate")
@@ -376,6 +402,38 @@ class RestartDedupTests(unittest.TestCase):
             self._listen()
         self.rpc.update.assert_called_once_with(**first)
         self.assertEqual(self._scrobbled(), [])
+
+
+class WithoutDiscordTests(ListenLoopCase):
+    """Discord is optional. Up to v1.2.0, listening stopped before the first sample without it."""
+
+    def test_tracks_are_scrobbled_without_discord(self):
+        self.discord_running = False
+        self._listen("Dinner Plate", "Schism")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate", "Schism"])
+
+    def test_restart_without_discord_scrobbles_once(self):
+        self.discord_running = False
+        self._listen("Dinner Plate")
+        self._listen("Dinner Plate", "Dinner Plate")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate"])
+
+    def test_inactivity_timeout_works_without_discord(self):
+        self.discord_running = False
+        with mock.patch.object(vg, "INACTIVITY_TIMEOUT_SEC", -1):
+            self._listen("Dinner Plate", None, "Dinner Plate")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate", "Dinner Plate"])
+
+    def test_discord_quitting_does_not_stop_listening(self):
+        self.rpc.update.side_effect = PipeClosed()
+        self._listen("Dinner Plate", "Schism")
+        self.assertEqual(self._scrobbled(), ["Dinner Plate", "Schism"])
+
+    def test_the_page_is_told_that_discord_is_unavailable(self):
+        self.discord_running = False
+        self._listen(None)
+        shown = [d["discord"]["text"] for ev, d in self.events if ev == "services"]
+        self.assertEqual(shown, ["Discord RPC: Unavailable", "Discord RPC: Idle"])
 
 
 if __name__ == "__main__":

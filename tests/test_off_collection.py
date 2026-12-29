@@ -185,6 +185,7 @@ class LoopTests(unittest.TestCase):
         self.rpc = mock.AsyncMock()
         self.events: list[tuple[str, dict]] = []
         self.eng = vinyl_engine.VinylEngine(lambda ev, data: self.events.append((ev, data)))
+        self.eng.inputs = mock.MagicMock(**{"interrupted.return_value": False, "changed.return_value": False})
         self.eng.collection = [dict(OWNED)]
         self.clock = 1_000_000.0
 
@@ -254,7 +255,7 @@ class LoopTests(unittest.TestCase):
         self.script = list(script)
         self.eng.stop_event.clear()
         self.eng.wake_event.clear()
-        asyncio.run(self.eng._listen_loop(None))
+        asyncio.run(self.eng._listen_loop())
         self.assertEqual([d["message"] for ev, d in self.events if ev == "log" and "[Error]" in d["message"]], [])
 
     def approve(self):

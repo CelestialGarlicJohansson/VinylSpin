@@ -4,35 +4,67 @@ Kept separate from ``vinyl_engine`` so they are trivially unit-testable.
 """
 from __future__ import annotations
 
+import re
+from collections import Counter
+
 import media_format
 import vinyl_gui as vg
 
 LINE_IN_HINTS = ("line", "uca202", "behringer", "usb audio codec")
 UCA202_HINTS = ("uca202", "behringer")
+_PORT_NUMBER_RE = re.compile(r"\(\d+- ?")
 
 
-def group_inputs(devices: list[tuple[int, str]]) -> list[dict]:
-    """Turn ``get_input_devices()`` output into UI rows grouped as Line-In or Microphone."""
-    rows = []
-    for idx, label in devices:
-        low = label.lower()
-        group = "Line-In" if any(h in low for h in LINE_IN_HINTS) else "Microphone"
-        rows.append({"id": str(idx), "label": label, "group": group})
+def _input_group(label: str) -> str:
+    return "Line-In" if any(h in label.lower() for h in LINE_IN_HINTS) else "Microphone"
+
+
+def group_inputs(devices: list[tuple[int, str, str]]) -> list[dict]:
+    """Turn ``get_input_devices()`` output into UI rows grouped as Line-In or Microphone.
+
+    The id is the name, which stays the same when Windows numbers the inputs anew. Of inputs with the same name, the
+    second one is "name #2".
+    """
+    rows, seen = [], Counter()
+    for idx, label, name in devices:
+        seen[name] += 1
+        input_id = name if seen[name] == 1 else f"{name} #{seen[name]}"
+        rows.append({"id": input_id, "index": idx, "label": label, "group": _input_group(label)})
     return rows
 
 
-def choose_input(items: list[dict], saved_idx: str) -> str:
-    """Saved device if still present, else a Behringer/UCA202, else the first Line-In, else the first device."""
-    saved_idx = (saved_idx or "").strip()
-    if saved_idx and any(i["id"] == saved_idx for i in items):
-        return saved_idx
+def missing_input(saved_id: str) -> dict:
+    """The row of an input that was chosen but is not connected."""
+    api, _, name = saved_id.partition(": ")
+    label = f"{name} ({api}, not connected)"
+    return {"id": saved_id, "name": name, "label": label, "group": _input_group(name), "missing": True}
+
+
+def _same_input(a: str, b: str) -> bool:
+    """In another USB port, "Line (USB Audio CODEC)" becomes "Line (2- USB Audio CODEC)"."""
+    short, long = sorted((_PORT_NUMBER_RE.sub("(", a), _PORT_NUMBER_RE.sub("(", b)), key=len)
+    # MME cuts names to 31 characters, so the one with the number may have lost its end.
+    return short == long or short.startswith("MME: ") and len(short) >= 31 and long.startswith(short)
+
+
+def find_input(items: list[dict], saved_id: str) -> dict | None:
+    """The row of the saved input, or None if it is not connected."""
+    for item in items:
+        if item["id"] == saved_id:
+            return item
+    renamed = [i for i in items if _same_input(i["id"], saved_id)]
+    return renamed[0] if len(renamed) == 1 else None
+
+
+def choose_input(items: list[dict]) -> dict | None:
+    """What to use until the user chooses: a Behringer/UCA202, else the first Line-In, else the first device."""
     for item in items:
         if any(h in item["label"].lower() for h in UCA202_HINTS):
-            return item["id"]
+            return item
     for item in items:
         if item["group"] == "Line-In":
-            return item["id"]
-    return items[0]["id"] if items else ""
+            return item
+    return items[0] if items else None
 
 
 def classify_log(message: str) -> str:

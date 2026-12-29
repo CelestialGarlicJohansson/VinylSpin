@@ -497,9 +497,7 @@
     $('medium').classList.toggle('is-live', on);
     renderPrintsFolder();
     $('listenText').textContent = status === 'listening' ? 'Listening' : status === 'stopping' ? 'Stopping' : 'Idle';
-    $('sigState').textContent = on ? 'Active' : 'Idle';
-    $('sigState').className = on ? 'ok' : 'warn';
-    if (!on) { state.level = FLAT_DB; }
+    if (!on) { state.level = FLAT_DB; setSignal('idle'); }
     renderTracks();
     updateNow();
   }
@@ -555,6 +553,7 @@
       case 'log': logLine(d.level || 'info', d.message, d.time); break;
       case 'status': setStatus(d.state); break;
       case 'services': applyServices(d); break;
+      case 'inputs': fillInputs(d); break;
       case 'tracklist': state.looking = !!d.looking; applyTracklist(d.tracklist); break;
       case 'now': state.unmatched = null; applyNow(d); break;
       case 'unmatched': state.unmatched = d; updateNow(); break;
@@ -681,14 +680,25 @@
     }
   }
 
+  // What arrives from the input. "Listening" alone does not mean that there is sound.
+  var SIGNALS = { active: ['Active', 'ok'], silent: ['Silent', 'warn'], none: ['No input', 'bad'], idle: ['Idle', 'warn'] };
+  function setSignal(name) {
+    var s = SIGNALS[name] || SIGNALS.idle;
+    if ($('sigState').textContent === s[0]) { return; }
+    $('sigState').textContent = s[0];
+    $('sigState').className = s[1];
+  }
+
   // Poll the level ~20x/s while listening (one cheap call; no event per audio block).
   var polling = false;
   function pollLevel() {
     if (polling || !listening()) { return; }
     polling = true;
-    call('get_level').then(function (db) {
-      state.level = typeof db === 'number' ? db : FLAT_DB;
+    call('get_level').then(function (r) {
       polling = false;
+      if (!listening()) { return; }   // stopped meanwhile
+      state.level = r && typeof r.db === 'number' ? r.db : FLAT_DB;
+      setSignal(r && r.signal);
     });
   }
 
@@ -1250,7 +1260,7 @@
         },
         manual_match: function (i) { emit({ event: 'now', data: { artist: tl.artist, track: tl.tracks[i].title, album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'manual', track_index: i, side: tl.tracks[i].side } }); emit({ event: 'scrobbled', data: { release_id: 1, track_index: i } }); return ok(); },
         sync_discogs: function () { emit({ event: 'sync', data: { running: true, current: 3, total: 10, label: 'Fetching tracklists' } }); setTimeout(function () { emit({ event: 'sync', data: { running: false, count: 144, username: 'mock' } }); }, 1500); return ok(); },
-        get_level: function () { return level; },
+        get_level: function () { return { db: level, signal: status === 'listening' ? 'active' : 'idle' }; },
         search_collection: function () { return [{ id: tl.release_id, artist: tl.artist, title: tl.title, year: tl.year, format: 'LP, Album' }]; },
         preview_release: function () { return tl; },
         lock_release: function () { learned = 3; emit({ event: 'tracklist', data: { tracklist: tl } }); emit({ event: 'locked', data: lockInfo() }); return ok(); },

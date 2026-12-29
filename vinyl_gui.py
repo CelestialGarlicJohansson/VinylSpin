@@ -3,6 +3,8 @@
 UI-free: the desktop UI is ui/ (pywebview) driven by vinyl_api.VinylApi and vinyl_engine.VinylEngine.
 The old Tkinter window lived here as VinylScrobblerGUI; it is in git history (commit df021c1).
 """
+import asyncio
+import errno
 import hashlib
 import inspect
 import json
@@ -21,14 +23,17 @@ import requests
 import sounddevice as sd
 from dotenv import load_dotenv
 from pypresence import ActivityType, AioPresence, StatusDisplayType
+from pypresence.exceptions import DiscordNotFound, InvalidPipe
 from scipy.io.wavfile import write as write_wav
 from shazamio import Shazam
 
 import media_format
+from discord_link import close_connection
 
 COFFEE_URL = "https://buymeacoffee.com/CelestialGarlic"
 LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/"
 SILENCE_RMS_THRESHOLD = 0.0025  # ~ -52.0 dBFS; preserves quiet line-in passages while skipping dead air
+CAPTURE_STALL_SEC = 10.0  # No audio blocks for this long: the input is gone or blocked.
 SILENCE_SLEEP_SECONDS = 2.0  # Fast wake-up poll when needle is up / silent
 WAKE_PROBE_SECONDS = 0.6     # Quick RMS probe before full capture
 # The LocalFP code (one average tone per track) is no longer used: album_prints.py replaced it.
@@ -91,6 +96,8 @@ SHOW_GUIDE = os.getenv("SHOW_GUIDE", "1").strip() != "0"  # Tutorial on the main
 LISTENBRAINZ_TIMEOUT_SEC = 20  # Submits timed out at 10 s during live spins.
 LISTENBRAINZ_MAX_ATTEMPTS = 2  # One retry for timeouts, connection errors, and 5xx only.
 LISTENBRAINZ_RETRY_BACKOFF_SEC = 2
+DISCORD_CONNECT_SEC = 10  # pypresence itself waits forever for the answer to its first message.
+DISCORD_BUSY_WAITS = (0.1, 0.3, 1.0)  # Pauses before trying a busy pipe again.
 
 USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"  # MusicBrainz asks for a contact URL.
 
@@ -583,7 +590,8 @@ def scrobble_lastfm(
             log_fn(f"[Last.fm] Ignored scrobble for '{artist} - {track}': {data}")
 
 
-def get_input_devices() -> list[tuple[int, str]]:
+def get_input_devices() -> list[tuple[int, str, str]]:
+    """(number, label, name) of each input PortAudio knows. Only the name is good for finding an input again."""
     devices = sd.query_devices()
     hostapis = sd.query_hostapis()
     priority = {
@@ -598,9 +606,11 @@ def get_input_devices() -> list[tuple[int, str]]:
             api_name = hostapis[dev["hostapi"]]["name"]
             prio = priority.get(api_name, 5)
             label = f"[{idx}] {dev['name']} ({api_name}, {dev['max_input_channels']}ch)"
-            ranked.append((prio, idx, label))
+            # Some drivers have line breaks and backslashes in a name, which do not survive in the .env file.
+            name = " ".join(dev["name"].replace("\\", "/").split())
+            ranked.append((prio, idx, label, f"{api_name}: {name}"))
     ranked.sort(key=lambda x: (x[0], x[1]))
-    return [(idx, label) for _, idx, label in ranked]
+    return [(idx, label, name) for _, idx, label, name in ranked]
 
 
 def compute_audio_metrics(samples: np.ndarray) -> tuple[float, float, float]:
@@ -1522,6 +1532,10 @@ def is_loud(samples: np.ndarray) -> bool:
     return compute_audio_metrics(samples)[0] >= SILENCE_RMS_THRESHOLD
 
 
+class InputError(Exception):
+    """An audio input cannot be used. The text says why."""
+
+
 def open_capture(device_index: int | None, on_block, level_fn=None, sample_rate: int = 44100):
     """A continuous mono input stream (a context manager). ``on_block`` gets each ~50 ms block."""
 
@@ -1530,9 +1544,14 @@ def open_capture(device_index: int | None, on_block, level_fn=None, sample_rate:
         if level_fn is not None:
             level_fn(compute_audio_metrics(indata)[1])
 
+    extra = None
+    if device_index is not None:
+        api = sd.query_hostapis(sd.query_devices(device_index)["hostapi"])["name"]
+        if api == "Windows WASAPI":  # Takes only the rate set in Windows, often 48 kHz, unless Windows may convert.
+            extra = sd.WasapiSettings(auto_convert=True)
     return sd.InputStream(
         samplerate=sample_rate, channels=1, dtype="float32", device=device_index,
-        blocksize=int(sample_rate * 0.05), callback=_callback,
+        blocksize=int(sample_rate * 0.05), callback=_callback, extra_settings=extra,
     )
 
 
@@ -1555,42 +1574,21 @@ def record_audio_snippet(
     """Record a snippet, measure signal levels, normalize it, and write a 16-bit WAV.
 
     ``level_fn(rms_db)`` (optional) is called ~20x/s during capture for a live meter; ``should_abort()``
-    (optional) ends the capture early (returns the silent result). With neither, behaviour is unchanged.
+    (optional) ends the capture early (returns the silent result). Raises InputError if no sound data arrives.
     """
-    if level_fn is None and should_abort is None:
-        recording = sd.rec(
-            int(seconds * sample_rate),
-            samplerate=sample_rate,
-            channels=1,
-            dtype="float32",
-            device=device_index,
-        )
-        sd.wait()
-    else:
-        total = int(seconds * sample_rate)
-        blocks: list[np.ndarray] = []
-        got = 0
-
-        def _on_block(indata, frames, _time, _status) -> None:
-            nonlocal got
-            blocks.append(indata.copy())
-            got += frames
-            if level_fn is not None:
-                level_fn(compute_audio_metrics(indata)[1])
-
-        with sd.InputStream(
-            samplerate=sample_rate,
-            channels=1,
-            dtype="float32",
-            device=device_index,
-            blocksize=int(sample_rate * 0.05),
-            callback=_on_block,
-        ):
-            while got < total:
-                if should_abort is not None and should_abort():
-                    return None, None, -120.0, -120.0
-                time.sleep(0.05)
-        recording = np.concatenate(blocks)[:total] if blocks else np.zeros((0, 1), dtype=np.float32)
+    total = int(seconds * sample_rate)
+    blocks: list[np.ndarray] = []
+    with open_capture(device_index, blocks.append, level_fn, sample_rate):
+        count, since = 0, time.monotonic()
+        while sum(map(len, blocks)) < total:
+            if should_abort is not None and should_abort():
+                return None, None, -120.0, -120.0
+            if len(blocks) != count:
+                count, since = len(blocks), time.monotonic()
+            elif time.monotonic() - since > CAPTURE_STALL_SEC:
+                raise InputError("it sends no sound data")
+            time.sleep(0.05)
+    recording = np.concatenate(blocks)[:total] if blocks else np.zeros(0, dtype=np.float32)
 
     rms, rms_db, peak_db = compute_audio_metrics(recording)
     if rms < SILENCE_RMS_THRESHOLD:
@@ -1630,30 +1628,40 @@ async def identify_track(shazam: Shazam, wav_path: str, log_fn=print) -> dict | 
             os.remove(wav_path)
 
 
-async def connect_discord_rpc(app_id: str, log_fn=print) -> AioPresence:
-    for pipe_idx in range(10):
-        candidate = AioPresence(app_id, pipe=pipe_idx)
-        try:
-            await candidate.connect()
-            log_fn(f"[Discord] Connected to RPC on pipe {pipe_idx} (App ID: {app_id})")
-            return candidate
-        except PermissionError:
-            try:
-                if getattr(candidate, "sock_writer", None) is not None:
-                    await candidate.close()
-            except Exception:
-                pass
-            continue
-        except Exception as e:
-            try:
-                if getattr(candidate, "sock_writer", None) is not None:
-                    await candidate.close()
-            except Exception:
-                pass
-            log_fn(f"[Discord] Pipe {pipe_idx} unavailable ({e})")
-            break
+def discord_pipes() -> list[int]:
+    """Numbers of the pipes a running Discord listens on. pypresence opens a pipe to see if it is there, which can
+    make it busy and then "not found"; Windows' own list is always right."""
+    return sorted(int(name[-1]) for name in os.listdir(r"\\.\pipe") if re.fullmatch(r"discord-ipc-\d", name))
 
-    raise RuntimeError(
-        "Could not connect to Discord RPC (Access is denied). "
-        "Ensure Discord and VinylSpin run at the same privilege level."
-    )
+
+async def _connect_discord_pipe(app_id: str, pipe: int) -> AioPresence:
+    for wait in (*DISCORD_BUSY_WAITS, None):
+        client = AioPresence(app_id, pipe=pipe)
+        try:
+            await asyncio.wait_for(client.connect(), DISCORD_CONNECT_SEC)
+            return client
+        except Exception as e:  # noqa: BLE001 - only a busy pipe is tried again.
+            close_connection(client)
+            if not isinstance(e, (DiscordNotFound, InvalidPipe)) and getattr(e, "errno", None) != errno.EINVAL:
+                raise
+            if wait is None:
+                raise ConnectionError("it is busy") from e
+        await asyncio.sleep(wait)
+
+
+async def connect_discord_rpc(app_id: str, log_fn=print) -> AioPresence:
+    """Connect to a running Discord.
+
+    Raises DiscordNotFound when there is none, PermissionError when Windows refuses the connection (only one of the
+    two runs as administrator), or whatever else went wrong. ``DiscordLink`` turns that into a log line.
+    """
+    problem: Exception | None = None
+    for pipe in discord_pipes():  # More than one when Discord PTB or Canary runs too.
+        try:
+            client = await _connect_discord_pipe(app_id, pipe)
+        except Exception as e:  # noqa: BLE001 - raised below, if no other pipe works.
+            problem = problem or e
+            continue
+        log_fn(f"[Discord] Connected to RPC on pipe {pipe} (App ID: {app_id})")
+        return client
+    raise problem or DiscordNotFound()
