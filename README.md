@@ -10,6 +10,27 @@ VinylSpin listens to your turntable in real time, cross-references your personal
 
 ---
 
+## Get Started
+
+VinylSpin is free and runs on Windows 10 and 11.
+
+1. **Download** the zip from the [latest release](https://github.com/CelestialGarlicJohansson/VinylSpin/releases/latest), extract it and run `VinylSpin.exe`. If Windows shows a warning, click **More info**, then **Run anyway**. It appears because the app isn't code-signed.
+2. **Connect your turntable** to the PC, through line-in or USB. A microphone works too.
+3. **Open Settings and add ListenBrainz, Last.fm or both.** [ListenBrainz](https://listenbrainz.org/) is free and only needs a token. Last.fm needs your own API key (see [Using Last.fm](#using-lastfm)).
+4. **Add your Discogs account** if you keep your collection there. Without it, VinylSpin shows no tracklist and asks before it scrobbles a new artist.
+5. **Press Start** and play a record.
+
+### Using Last.fm
+
+You need your own Last.fm API key. If you already have one, it still works without Pro. A new one takes [Last.fm Pro](https://www.last.fm/pro) for one month ($4.99). You can cancel Pro once you have the key: Last.fm says it [keeps working for scrobbling](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188).
+
+1. [Create an API key](https://www.last.fm/api/account/create) and copy the secret right away. Last.fm shows it only once.
+2. In VinylSpin's Settings, enter your Last.fm username, API key and API secret.
+3. Click **Get Last.FM Session Key** and approve access in your browser. Back in VinylSpin, click **I've approved it — fetch key**.
+4. Click **Save Settings**.
+
+---
+
 ## Features
 
 ### Core Experience
@@ -55,3 +76,8 @@ The same steps are in the app: click **Tutorial** at the top, then **Deep Cuts**
 
 ### Feedback & Support
 - Have questions, bug reports, or feature ideas? Feel free to DM **`garlicjohansson`** on Discord or open an issue on GitHub.
+
+### About
+I build VinylSpin with help from various AI tools and test it on my own turntable. The app itself doesn't use AI.
+
+This application uses Discogs' API but is not affiliated with, sponsored or endorsed by Discogs. 'Discogs' is a trademark of Zink Media, LLC.
