@@ -456,6 +456,133 @@ a.btn {
   align-items: center;
 }
 
+/* Music files: the player takes the place of the audio input */
+.app.is-files .audio-card,
+.app.is-files .not-files,
+.app:not(.is-files) .player-card {
+  display: none;
+}
+
+.player-card {
+  padding: var(--sp-2) var(--sp-3);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-evenly;
+  gap: var(--sp-1);
+}
+
+.player-row,
+.player-keys,
+.volume {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.player-row {
+  justify-content: space-between;
+}
+
+.player-card svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.btn-key {
+  padding: 6px 10px;
+}
+
+.btn-play {
+  padding: 8px 18px;
+}
+
+.btn-play.is-playing .when-paused,
+.btn-play:not(.is-playing) .when-playing {
+  display: none;
+}
+
+.volume {
+  color: var(--text-dim);
+}
+
+.volume .arcs {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.volume .slider {
+  width: 84px;
+}
+
+.player-time {
+  flex: none;
+  min-width: 34px;
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+}
+
+#trackTime {
+  text-align: right;
+}
+
+#seek {
+  flex: 1;
+  min-width: 0;
+}
+
+/* --done: how much of the line is behind the knob, set by app.js */
+.slider {
+  appearance: none;
+  height: 18px;
+  margin: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, var(--accent) var(--done, 0%), var(--bg-inset) var(--done, 0%));
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+.slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.slider:disabled {
+  cursor: default;
+}
+
+.slider:disabled::-webkit-slider-thumb {
+  visibility: hidden;
+}
+
+/* Something is being dragged over the window */
+.app.is-drop::after {
+  content: "Drop your music here";
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg-app) 82%, transparent);
+  border: 3px dashed var(--accent);
+  color: var(--accent);
+  font-size: var(--fs-title);
+  font-weight: 600;
+  pointer-events: none;
+}
+
 .select {
   flex: 1;
   min-width: 0;
@@ -481,13 +608,54 @@ a.btn {
 
 .wave-head {
   flex: none;
-  padding: 5px var(--sp-3) 0;
-  text-align: right;
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  padding: 3px var(--sp-3) 0;
   font-size: var(--fs-sm);
   color: var(--text-dim);
   white-space: nowrap;
+}
+
+.wave-state {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* A button, because a click counts 87 as 174 and back. Most tempos have only one way: then it is just a number. */
+.bpm {
+  flex: none;
+  padding: 0 4px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 24px;
+}
+
+.bpm small {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.bpm.is-unknown {
+  color: var(--text-dim);
+}
+
+.bpm:enabled {
+  cursor: pointer;
+}
+
+.bpm:enabled:hover {
+  background: var(--btn-bg-hover);
 }
 
 /* Fixed-width readout so the header text does not jitter as the level changes. */
@@ -615,7 +783,7 @@ a.btn {
 .learn.is-done .learn-count { color: var(--ok); }
 .learn.is-done .learn-bar span { background: var(--ok); }
 
-/* What are you playing: Vinyl, CD, Cassette */
+/* What are you playing: Vinyl, CD, Cassette, Files */
 .art-card > .playing {
   flex: 1 0 auto;
   display: flex;
@@ -693,7 +861,7 @@ a.btn {
   to { transform: rotate(360deg); }
 }
 
-/* Short card: the three formats side by side */
+/* Short card: the formats side by side */
 @container art (max-height: 480px) {
   .playing-label {
     position: absolute;       /* still read aloud */
@@ -906,6 +1074,20 @@ a.btn {
 
 .btn-follow[hidden] {
   display: none;
+}
+
+.btn-list {
+  gap: 7px;
+  padding: 3px 12px;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.btn-list svg {
+  width: 15px;
+  color: var(--accent);
 }
 
 @keyframes side-flash {
@@ -1659,7 +1841,7 @@ dialog.modal.modal-wide {
 /* A low window: the tutorial still shows its buttons without scrolling. */
 @media (max-height: 639px) {
   .guide { max-height: 88vh; }
-  .guide [data-panel="deep"] .guide-steps button:not([aria-current]) span { display: none; }
+  .guide .guide-steps button:not([aria-current]) span { display: none; }
 }
 
 /* The start screen, in the place of the empty tracklist. It adapts to that space and never scrolls. */
@@ -1706,7 +1888,7 @@ dialog.modal.modal-wide {
 /* Little height: only the current step is explained, and the pictures are smaller. */
 @container teach (max-height: 429px) or ((max-width: 859px) and (max-height: 579px)) {
   .teach-box .guide-panels { padding: var(--sp-2) var(--sp-3); }
-  .teach-box [data-panel="deep"] .guide-steps button:not([aria-current]) span { display: none; }
+  .teach-box .guide-steps button:not([aria-current]) span { display: none; }
   .teach-box .guide-steps button { padding-top: 5px; padding-bottom: 5px; }
   .teach-box [data-panel="deep"] .guide-steps button::before { top: 2px; }
   .teach-box .guide-main { grid-template-columns: minmax(0, 1fr) 246px; }
@@ -1783,7 +1965,8 @@ dialog.modal.modal-wide {
 .guide-stage[data-step="4"] .scene-4,
 .guide-stage[data-step="1"] .scene-media,
 .guide-stage[data-step="2"] .scene-start,
-.guide-stage[data-step="3"] .scene-enjoy { display: flex; }
+.guide-stage[data-step="3"] .scene-enjoy,
+.guide-stage[data-step="4"] .scene-list { display: flex; }
 
 .sc-title {
   color: var(--text-dim);
@@ -1918,6 +2101,14 @@ dialog.modal.modal-wide {
 .scene-enjoy .sc-row em { font-size: var(--fs-sm); animation: sc-tick 8s infinite; }
 .scene-enjoy .sc-row:nth-child(3) em { animation-name: sc-tick2; }
 .scene-enjoy .sc-first em { animation: sc-late 8s infinite; }
+
+.scene-list { align-items: center; justify-content: center; gap: 22px; }
+.scene-list .sc-btn { margin: 0; display: flex; align-items: center; gap: 8px; background: var(--btn-bg); border-color: var(--border-hi); color: var(--text); font-weight: 600; animation-name: sc-press2; }
+.scene-list .sc-btn svg { width: 15px; color: var(--accent); }
+.scene-list .paw { left: 74px; top: 22px; animation: paw-press 8s infinite; }
+.sc-sheet { padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; background: var(--bg-panel); border: 1px solid var(--accent); border-radius: var(--radius); font-size: var(--fs-sm); white-space: nowrap; animation: sc-found 8s infinite; }
+.sc-sheet i { margin-right: 10px; color: var(--text-dim); font-style: normal; }
+.sc-sheet b { display: inline-block; width: 76px; color: var(--accent); }
 
 .scene-4 { align-items: center; justify-content: center; }
 .cat { width: 220px; }

@@ -8,13 +8,14 @@ from __future__ import annotations
 import re
 
 DEFAULT = "vinyl"
+FILES = "files"  # Music files on this PC. The app plays them itself, so there is nothing to listen to or recognize.
 # (key, label, Discogs format names that count as this format)
 FORMATS = (
     ("vinyl", "Vinyl", ("vinyl", "shellac", "flexi-disc", "lathe cut", "acetate")),
     ("cd", "CD", ("cd", "cdr", "cdv", "sacd")),
     ("cassette", "Cassette", ("cassette", "microcassette")),
 )
-_LABELS = {key: label for key, label, _ in FORMATS}
+_LABELS = {key: label for key, label, _ in FORMATS} | {FILES: "Files"}
 _KEY_BY_NAME = {name: key for key, _, names in FORMATS for name in names}
 _QTY_RE = re.compile(r"^(\d+)\s*[\u00d7x]\s*", re.IGNORECASE)
 
@@ -34,7 +35,7 @@ def label(key: str) -> str:
 
 
 def options() -> list[dict]:
-    return [{"key": key, "label": text} for key, text, _ in FORMATS]
+    return [{"key": key, "label": text} for key, text in _LABELS.items()]
 
 
 def disc_counts(format_str: str) -> dict[str, int]:
@@ -73,6 +74,8 @@ def rank(format_str: str, key: str) -> int:
 
 def for_release(format_str: str, current: str) -> str:
     """The format to show for a release picked by hand: ``current`` when it fits, else the release's own."""
+    if current == FILES:
+        current = DEFAULT
     if not is_other_format(format_str, current):
         return current
     media = release_media(format_str)

@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import webbrowser
+from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
 import requests
@@ -60,6 +61,7 @@ class VinylApi:
     def _attach(self, window) -> None:
         self._window = window
         window.events.closing += self._on_closing
+        window.events.loaded += self._accept_files
 
     def _on_closing(self) -> None:
         self._engine.shutdown()
@@ -118,6 +120,8 @@ class VinylApi:
             "coffee_url": vg.COFFEE_URL,
             "skin": vg.UI_SKIN,
             "show_guide": vg.SHOW_GUIDE,
+            "files": eng.files.state(),
+            "volume": os.getenv("PLAYER_VOLUME") or "100",
         }
 
     # ---- audio / listening ----------------------------------------------------------------------
@@ -143,8 +147,11 @@ class VinylApi:
         return self._engine.sample_now()
 
     def get_level(self) -> dict:
-        """{db: input level in dBFS (-120 = flat/idle), signal: active|silent|none|idle}; polled ~20x/s while listening."""
+        """{db: input level in dBFS (-120 = flat/idle), signal: active|silent|none|idle, bpm, bpm_flip}; polled ~20x/s while listening."""
         return self._engine.get_level()
+
+    def flip_bpm(self) -> dict:
+        return self._engine.flip_bpm()
 
     def sync_discogs(self) -> dict:
         if not self._engine.sync_discogs(force=True):
@@ -191,6 +198,57 @@ class VinylApi:
             return {"ok": False, "error": f"Could not open the folder window: {e}"}
         return {"ok": True, "folder": str(picked[0]) if picked else ""}
 
+    # ---- music files -----------------------------------------------------------------------------
+    def _accept_files(self) -> None:
+        """Only Python learns the full path of a file that is dropped on the window."""
+        from webview.dom import DOMEventHandler  # Only needed here, and the tests run without it.
+
+        self._window.dom.document.events.drop += DOMEventHandler(self._on_drop, prevent_default=True)
+
+    def _on_drop(self, event) -> None:
+        dropped = (event.get("dataTransfer") or {}).get("files") or []
+        paths = [f["pywebviewFullPath"] for f in dropped if f.get("pywebviewFullPath")]
+        if paths:
+            result = self._engine.files.open(paths)
+            if not result["ok"]:
+                self._engine.log(f"[!] {result['error']}")
+
+    def open_music_folder(self) -> dict:
+        """Ask for a folder with the Windows dialog, and play what is in it."""
+        import webview  # As above.
+
+        last = os.getenv("MUSIC_FOLDER", "")
+        start = last if last and os.path.isdir(last) else str(Path.home() / "Music")
+        try:
+            picked = self._window.create_file_dialog(webview.FileDialog.FOLDER, directory=start)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"Could not open the folder window: {e}"}
+        if not picked:
+            return {"ok": True, "opened": False}
+        folder = Path(str(picked[0]))
+        result = self._engine.files.open([folder])
+        if result["ok"]:
+            os.environ["MUSIC_FOLDER"] = folder.parent.as_posix()  # The next album is probably beside this one.
+            set_key(str(vg.ENV_PATH), "MUSIC_FOLDER", os.environ["MUSIC_FOLDER"])
+        return {**result, "opened": result["ok"]}
+
+    def set_volume(self, percent) -> dict:
+        """The page sets the loudness itself. Here it is only kept for the next time."""
+        os.environ["PLAYER_VOLUME"] = str(min(100, max(0, int(percent))))
+        set_key(str(vg.ENV_PATH), "PLAYER_VOLUME", os.environ["PLAYER_VOLUME"])
+        return {"ok": True}
+
+    def report_playing(self, kind, index, position=0, length=0) -> dict:
+        """The page plays a file: started, tick, moved, paused, resumed, or failed."""
+        try:
+            return self._engine.files.report(str(kind), int(index), float(position or 0), float(length or 0))
+        except (TypeError, ValueError):
+            return {"ok": False}
+
+    def send_sound(self, data, rate) -> None:
+        """What is playing, as 16-bit mono samples in Base64, for the tempo."""
+        self._engine.files.sound(str(data), float(rate))
+
     # ---- links ----------------------------------------------------------------------------------
     def open_url(self, url) -> dict:
         url = str(url or "")
@@ -202,6 +260,16 @@ class VinylApi:
     def open_data_folder(self) -> dict:
         try:
             os.startfile(str(vg.APP_DATA_DIR))
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+        return {"ok": True}
+
+    def open_set_list(self) -> dict:
+        path = self._engine.set_list.path()
+        if path is None:
+            return {"ok": False, "error": "The set list is still empty. It starts with the first track that is scrobbled."}
+        try:
+            os.startfile(str(path))
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
         return {"ok": True}

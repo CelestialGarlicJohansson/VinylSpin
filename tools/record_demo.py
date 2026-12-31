@@ -59,7 +59,7 @@ ALBUM = {
 BACKEND = """
 (() => {
   const album = __ALBUM__;
-  let status = 'idle', learned = 0;
+  let status = 'idle', learned = 0, playing = false;
   const emit = (event, data) => window.VinylBridge.onEvent({ event, data });
   const log = (message, level) => {
     const d = new Date();
@@ -78,6 +78,7 @@ BACKEND = """
     log,
     play(i, source, played) {
       const t = album.tracks[i];
+      playing = true;
       emit('now', { artist: t.artist, track: t.title, album: album.title, year: album.year, format: 'CD \\u2022 Mixed', release_id: 9,
         discogs_url: 'https://www.discogs.com/release/9', art_url: 'demo-cover.svg', source, track_index: i, side: 'CD' });
       log(({ manual: '[Manual] Selected ', learned: '[Learned] Recognized ' }[source] || '[Follow] Now playing ') + line(i));
@@ -100,12 +101,14 @@ BACKEND = """
   const setStatus = s => { status = s; emit('status', { state: s }); emit('services', services()); return ok(); };
   window.pywebview = { api: {
     ready: () => ({ inputs: { items: [{ id: '2', label: 'Line In (USB Audio)', group: 'Line-In' }], selected: '2' },
-      status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }],
+      status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' },
+        { key: 'files', label: 'Files' }],
       medium: localStorage.getItem('demo.medium') || 'vinyl', off_collection: null, services: services(), tracklist: null, now: null, sync: { running: false },
       missing_count: 0, skin: '', show_guide: false, log: [] }),
     get_level: () => {
       const t = Date.now() / 1000, on = status === 'listening';
-      return { db: on ? -21 + 5 * Math.sin(t * 9) + 4 * Math.sin(t * 23.7) + 3 * Math.sin(t * 51.3) : -120, signal: on ? 'active' : 'idle' };
+      return { db: on ? -21 + 5 * Math.sin(t * 9) + 4 * Math.sin(t * 23.7) + 3 * Math.sin(t * 51.3) : -120, signal: on ? 'active' : 'idle',
+        bpm: on && playing ? 174 : null, bpm_flip: true };
     },
     search_collection: q => q ? [{ id: 9, artist: album.artist, title: album.title, year: album.year, format: 'CD, Mixed' }] : [],
     preview_release: () => album,
@@ -219,7 +222,7 @@ class Recorder:
 
 def open_app(page) -> None:
     page.goto((ROOT / "ui" / "index.html").as_uri())
-    page.wait_for_function("document.querySelectorAll('#medium button').length === 3")
+    page.wait_for_function("document.querySelectorAll('#medium button').length === 4")
 
 
 def record(page) -> list[Image.Image]:

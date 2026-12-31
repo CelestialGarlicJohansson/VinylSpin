@@ -24,7 +24,7 @@
     <!-- Toolbar: listening controls (the OS provides the real window chrome) -->
     <header class="toolbar" aria-label="Listening controls">
       <!-- One line at every width: at-* parts show only where the bar has room for them (styles.css) -->
-      <button type="button" class="btn btn-go" id="btnStart" title="Start Listening"><span>&#9654; Start<span class="at-medium"> Listening</span></span></button>
+      <button type="button" class="btn btn-go" id="btnStart" title="Start Listening"><span>&#9654; Start<span class="at-medium not-files"> Listening</span></span></button>
       <button type="button" class="btn btn-stop" id="btnStopListen" title="Stop Listening" disabled>&#9632; Stop</button>
       <button type="button" class="btn" id="btnSample" title="Take a sample right now"><span>Sample<span class="at-medium"> Now</span></span></button>
       <button type="button" class="btn tnum" id="btnSync" title="Sync Discogs"><span id="syncIdle">Sync<span class="at-medium"> Discogs</span></span><span id="syncBusy" hidden>Sync<span class="at-medium">ing</span> <span id="syncCount"></span></span></button>
@@ -40,7 +40,7 @@
       </div>
     </header>
 
-    <!-- Top row: audio input selector + live input waveform -->
+    <!-- Top row: audio input selector (or the player, for music files) + live waveform -->
     <section class="top-row" aria-label="Audio input">
       <div class="card audio-card">
         <label class="label" for="inputSelect">Audio Input (Mic / Line-In)</label>
@@ -50,8 +50,28 @@
         </div>
       </div>
 
+      <div class="card player-card" role="group" aria-label="Music player">
+        <div class="player-row">
+          <button type="button" class="btn btn-sm" id="btnOpenFolder" title="Open a folder with music. You can also drop files or a folder on this window.">Open Folder&hellip;</button>
+          <span class="player-keys">
+            <button type="button" class="btn btn-key" id="btnPrev" title="Previous track" aria-label="Previous track"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h2v10H3ZM13 3v10L6 8Z"/></svg></button>
+            <button type="button" class="btn btn-key btn-play" id="btnPlay" title="Play" aria-label="Play"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="when-paused" d="M4 2.500v11L13.500 8Z"/><path class="when-playing" d="M4 3h3v10H4ZM9 3h3v10H9Z"/></svg></button>
+            <button type="button" class="btn btn-key" id="btnNext" title="Next track" aria-label="Next track"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3h2v10h-2ZM3 3v10l7-5Z"/></svg></button>
+          </span>
+          <label class="volume" title="Volume"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6v4h2.500L8 13V3L4.500 6Z"/><path class="arcs" d="M10.500 5.500a3.500 3.500 0 0 1 0 5M12.500 3.500a6.300 6.300 0 0 1 0 9"/></svg><input type="range" class="slider" id="volume" min="0" max="100" value="100" aria-label="Volume"></label>
+        </div>
+        <div class="player-row">
+          <span class="player-time tnum" id="playedTime">0:00</span>
+          <input type="range" class="slider" id="seek" min="0" max="1" value="0" step="1" aria-label="Position in the track" disabled>
+          <span class="player-time tnum" id="trackTime">0:00</span>
+        </div>
+      </div>
+
       <div class="card wave-card" aria-label="Live audio input">
-        <div class="wave-head">Signal: <span id="sigState" class="ok">Active</span> | Auto-Detect: <span id="autoState" class="ok">On</span> | <span id="dbReadout" class="tnum">-24 dB</span></div>
+        <div class="wave-head">
+          <button type="button" class="bpm tnum is-unknown" id="bpmReadout" title="Shows the speed once a steady beat was heard for about 10 seconds" disabled><span id="bpmValue">&ndash;</span> <small>BPM</small></button>
+          <span class="wave-state">Signal: <span id="sigState" class="ok">Active</span> | <span class="not-files">Auto-Detect: <span id="autoState" class="ok">On</span> | </span><span id="dbReadout" class="tnum">-24 dB</span></span>
+        </div>
         <canvas id="wave" class="wave-canvas" role="img" aria-label="Live audio input waveform, left and right channels"></canvas>
       </div>
     </section>
@@ -125,6 +145,7 @@
             <span class="side-follow">
               <span class="side-chip" id="sideChip" aria-live="polite">Waiting for a detection</span>
               <button type="button" class="btn btn-sm btn-follow" id="btnFollow" hidden>Back to Side A</button>
+              <button type="button" class="btn btn-sm btn-list" id="btnSetList" title="Open the list of what was played in this session, with the time and the BPM"><svg viewBox="0 0 14 12" aria-hidden="true"><path d="M1 2h1M5 2h8M1 6h1M5 6h8M1 10h1M5 10h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg> Set List</button>
             </span>
           </div>
           <div class="tracklist-body">
@@ -156,8 +177,8 @@
               <div class="side-preview" id="sidePreview" hidden></div>
             </div>
             <div class="link-row">
-              <button type="button" class="link-btn" id="lnkInfo">View Release Info</button>
-              <button type="button" class="link-btn" id="lnkMatch">Manual Match</button>
+              <button type="button" class="link-btn not-files" id="lnkInfo">View Release Info</button>
+              <button type="button" class="link-btn not-files" id="lnkMatch">Manual Match</button>
               <button type="button" class="link-btn" id="lnkLastfm">Last.fm Profile</button>
             </div>
           </div>
@@ -311,9 +332,10 @@
             <p class="modal-note">VinylSpin finds the album and scrobbles every track.</p>
             <div class="guide-main">
               <ol class="guide-steps">
-                <li><button type="button" data-step="1"><strong>Put on a record, CD, or tape</strong><span>Choose Vinyl, CD, or Cassette on the left.</span></button></li>
+                <li><button type="button" data-step="1"><strong>Put on a record, CD, or tape</strong><span>Choose Vinyl, CD, or Cassette on the left. For music on this PC, choose Files and open its folder.</span></button></li>
                 <li><button type="button" data-step="2"><strong>Press Start</strong><span>VinylSpin listens and recognizes each track by itself.</span></button></li>
                 <li><button type="button" data-step="3"><strong>Enjoy the music</strong><span>The tracklist follows along, and every track is scrobbled. If an album is not in your Discogs collection, VinylSpin asks first.</span></button></li>
+                <li><button type="button" data-step="4"><strong>See what you played</strong><span>Click Set List above the tracklist for every track, with the time and BPM. Each session is saved as a text file.</span></button></li>
               </ol>
               <div class="guide-stage" data-step="1" aria-hidden="true">
                 <div class="scene scene-media">
@@ -332,6 +354,15 @@
                   <div class="sc-row"><i>1.</i>Intro: Can Opener<em>Scrobbled &#10003;</em></div>
                   <div class="sc-row"><i>2.</i>3 AM Zoomies<em>Scrobbled &#10003;</em></div>
                   <div class="sc-row sc-first"><i>3.</i>Knock It Off the Table<em>&#9834;</em></div>
+                </div>
+                <div class="scene scene-list">
+                  <div class="sc-at"><div class="sc-btn"><svg viewBox="0 0 14 12" aria-hidden="true"><path d="M1 2h1M5 2h8M1 6h1M5 6h8M1 10h1M5 10h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg> Set List</div><svg class="paw" viewBox="0 0 40 40"><use href="#pawShape"/></svg></div>
+                  <div class="sc-sheet">
+                    <div><i>21:04</i><b>128.0 BPM</b>Red Dot</div>
+                    <div><i>21:09</i><b>126.5 BPM</b>If I Fits</div>
+                    <div><i>21:13</i><b>174.0 BPM</b>3 AM Zoomies</div>
+                    <div><i>21:18</i><b>172.4 BPM</b>Empty Bowl</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -411,6 +442,7 @@
     </div>
   </dialog>
 
+  <script src="player.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

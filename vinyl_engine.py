@@ -39,7 +39,10 @@ from album_follow import NEAR_CHANGE_SEC, AlbumClock, parse_length
 from album_prints import AlbumPrints, Found, Take, resample
 from audio_inputs import AudioInputs, TryAgain
 from discord_link import DiscordLink
+from file_player import FilePlayer
 from off_collection import HeardTrack, OffCollectionState, OffRecord, off_track_key, same_artist
+from set_list import SetList
+from tempo import EVERY_SEC, TempoMeter
 from vinyl_session import SessionState, observe_detection
 
 LEVEL_STALE_SEC = 0.4  # A level older than this means no capture is running: the meter reads flat.
@@ -94,6 +97,8 @@ class VinylEngine:
         self._level_ts = 0.0
         self._quiet_blocks = SILENT_BLOCKS  # Blocks of sound data since the last one with sound...
         self._signal_from = ""  # ...from this input.
+        self.tempo = TempoMeter()
+        self.set_list = SetList(self.tempo.between, lambda: vg.BPM_COUNT)
         self.inputs = AudioInputs(self.log, self._publish_inputs)
         self._input_fault = ""  # Why no sound data arrives, as last logged. Empty while it does.
         # Albums learned while they were followed.
@@ -114,6 +119,7 @@ class VinylEngine:
         self._sound_since: float | None = None  # When sound came back after silence.
         self._last_hit_ts = 0.0  # Last sample that heard the confirmed track.
         self._sample_forced = False  # Sample Now: check at once while following.
+        self.files = FilePlayer(self)
 
     # ---- plumbing -------------------------------------------------------------------------------
     def emit(self, event: str, data: dict | None = None) -> None:
@@ -147,12 +153,39 @@ class VinylEngine:
         self._input_fault = ""
 
     def get_level(self) -> dict:
-        """The level in dBFS, and what arrives from the input: "active", "silent", "none" (it fails), or "idle"."""
+        """The level in dBFS, and what arrives from the input: "active", "silent", "none" (it fails), or "idle".
+        While listening also the tempo (None = not known), and whether it can be counted another way."""
         if not self.is_listening():
             return {"db": FLAT_DB, "signal": "idle"}
         fresh = time.monotonic() - self._level_ts <= LEVEL_STALE_SEC
         signal = "none" if self._input_fault else "active" if self._quiet_blocks < SILENT_BLOCKS else "silent"
-        return {"db": self._level_db if fresh else FLAT_DB, "signal": signal}
+        return {"db": self._level_db if fresh else FLAT_DB, "signal": signal, **self.tempo_state()}
+
+    # ---- tempo ----------------------------------------------------------------------------------
+    def tempo_state(self) -> dict:
+        tempo = self.tempo.now()
+        return {"bpm": tempo and round(tempo.bpm(vg.BPM_COUNT), 1), "bpm_flip": bool(tempo and tempo.can_flip())}
+
+    def flip_bpm(self) -> dict:
+        """The user counts the other way: 174 instead of 87, or the reverse. Remembered, also for the next records."""
+        tempo = self.tempo.now()
+        if tempo is None or not tempo.can_flip():
+            return {"ok": False, "error": "This tempo can only be counted one way."}
+        vg.BPM_COUNT = "slow" if tempo.bpm(vg.BPM_COUNT) > tempo.slow else "fast"
+        os.environ["BPM_COUNT"] = vg.BPM_COUNT
+        set_key(str(vg.ENV_PATH), "BPM_COUNT", vg.BPM_COUNT)
+        self.set_list.update()
+        return {"ok": True, **self.tempo_state()}
+
+    def watch_tempo(self, done: threading.Event) -> None:
+        """Runs in a thread of its own while there is something to listen to."""
+        while not done.wait(EVERY_SEC):
+            try:
+                self.tempo.measure(time.time())
+                self.set_list.update()
+            except Exception as e:  # noqa: BLE001 - the tempo is an extra. It must never disturb the listening.
+                self._note(f"[Error] Tempo: {e}")
+        self.tempo.forget()
 
     # ---- services / config ----------------------------------------------------------------------
     def services(self) -> dict:
@@ -170,7 +203,7 @@ class VinylEngine:
     def publish_services(self) -> None:
         self.emit("services", self.services())
 
-    def _set_discord(self, state: str) -> None:
+    def set_discord(self, state: str) -> None:
         self.discord_state = state
         self.publish_services()
 
@@ -241,6 +274,7 @@ class VinylEngine:
                     self.log,
                     self.on_level,  # UI-only: feeds the live meter.
                     lambda: self.stop_event.is_set() or self._follow is not None or self.inputs.interrupted(),
+                    on_sound=self.tempo.add,
                 )
         except vg.InputError as e:
             self._input_failed(e)
@@ -251,11 +285,24 @@ class VinylEngine:
 
     # ---- media format (what is playing: vinyl, CD, cassette) --------------------------------------
     def _store_medium(self, key: str) -> None:
-        vg.MEDIA_FORMAT = key
+        before, vg.MEDIA_FORMAT = vg.MEDIA_FORMAT, key
         os.environ["MEDIA_FORMAT"] = key
         set_key(str(vg.ENV_PATH), "MEDIA_FORMAT", key)
         self.log(f"[Format] Now playing from: {media_format.label(key)}.")
         self.emit("medium", {"medium": key})
+        if key == media_format.FILES:
+            self.stop_listening()  # Or it would hear, and scrobble, what the app itself plays.
+            self._stop_follow()
+            self._release_lock()
+            self._forget_spin()
+            self.files.show()
+        elif before == media_format.FILES:
+            self.files.leave()
+            self._forget_spin()
+
+    @staticmethod
+    def _playing_files() -> bool:
+        return vg.MEDIA_FORMAT == media_format.FILES
 
     def set_medium(self, key) -> dict:
         """The user says what is playing. Relabels the current track at once; never scrobbles it again."""
@@ -751,8 +798,13 @@ class VinylEngine:
         asked: asyncio.Task | None = None
         checked: tuple = ()  # (clock, its snippet, when that started, is it within one learned track, ask Shazam too)
         question: tuple = ()  # (clock, when Shazam was asked, is it within one learned track)
+
+        def keep(block: np.ndarray) -> None:
+            blocks.append(block)
+            self.tempo.add(block)
+
         try:
-            with self.inputs.use() as row, vg.open_capture(row["index"], blocks.append, self.on_level):
+            with self.inputs.use() as row, vg.open_capture(row["index"], keep, self.on_level):
                 self._signal_starts(row)
                 while not self.stop_event.is_set() and self._follow is not None and not self.inputs.interrupted():
                     await asyncio.sleep(0.25)
@@ -1186,7 +1238,7 @@ class VinylEngine:
 
         if self._spin is not None and self._spin["off_id"] in gone:
             self._spin["off_id"] = rec.id
-        on_top = self.off_collection.current_id() == rec.id and not self.session.hard_lock
+        on_top = self.off_collection.current_id() == rec.id and not self.session.hard_lock and not self._playing_files()
         if release_now and on_top:
             self._show_off_collection(release_now[-1], rec.id)
             if self.is_listening():
@@ -1235,6 +1287,8 @@ class VinylEngine:
 
     def _off_visible(self, record_id: int) -> bool:
         """Is this record the one on screen (approved and playing, or waiting with nothing else confirmed)?"""
+        if self._playing_files():
+            return False
         if self._spin is not None:
             return self._spin["off_id"] == record_id
         return self.session.last_track_key == "" and self.off_collection.current_id() == record_id
@@ -1337,7 +1391,7 @@ class VinylEngine:
         held, is_current = res
         self.log(f"[Not in Discogs] Approved '{held[-1].artist}': scrobbling {len(held)} held track(s).")
         self._publish_off_collection()
-        if is_current and not self.session.hard_lock:
+        if is_current and not self.session.hard_lock and not self._playing_files():
             self._show_off_collection(held[-1], record_id)
             if self.is_listening():  # When stopped, Discord is restored once the track is heard again.
                 self._queue_rpc_update(self._presence)
@@ -1373,12 +1427,16 @@ class VinylEngine:
         heard_at: float,
         album_artist: str = "",
         release_id=None,
+        file_info: dict | None = None,
     ) -> bool:
         """Send one track to Last.fm and ListenBrainz unless it is in cooldown. Blocking: call off the event loop."""
-        in_cooldown, remaining = vg.is_in_cooldown(track_key, vg.SCROBBLE_COOLDOWN_SEC, heard_at)
+        # The cooldown is for a record that is recognized twice. A file that is played again was played again.
+        cooldown = vg.SCROBBLE_COOLDOWN_SEC if file_info is None else 0
+        in_cooldown, remaining = vg.is_in_cooldown(track_key, cooldown, heard_at)
         if in_cooldown:
             self.log(f"[Cooldown] Skipping duplicate scrobble for '{artist} - {track}' ({remaining}s left).")
             return False
+        self.set_list.add(heard_at, artist, track, album)  # Also if sending it fails.
         lastfm_enabled = bool(vg.LASTFM_API_KEY and vg.LASTFM_API_SECRET and vg.LASTFM_SESSION_KEY)
         if lastfm_enabled:
             vg.scrobble_lastfm(artist, track, album, int(heard_at), log_fn=self.log, album_artist=album_artist)
@@ -1390,11 +1448,20 @@ class VinylEngine:
             album_artist=album_artist,
             release_id=release_id,
             listened_at=int(heard_at),
+            **({} if file_info is None else {"file_info": file_info}),
         )
         if not (submitted_lb or lastfm_enabled):
             return False
         vg.record_scrobble_timestamp(track_key, heard_at)
         return True
+
+    def scrobble_file(self, track, started_at: float) -> bool:
+        """A music file (see local_files.Track) that was played long enough."""
+        info = {"duration_ms": round(track.length * 1000), "tracknumber": str(track.number)}
+        return self._scrobble(
+            track.artist, track.title, track.album, vg.make_track_key(track.artist, track.title), started_at,
+            track.album_artist, file_info={k: v for k, v in info.items() if v},
+        )
 
     # ---- picker lock (Phase 1) ------------------------------------------------------------------
     def search_collection(self, query: str) -> list[dict]:
@@ -1419,6 +1486,9 @@ class VinylEngine:
         tl = build_tracklist(match)
         if not tl:
             return {"ok": False, "error": "That release has no tracklist to lock to."}
+        medium = media_format.for_release(match.get("format_str", ""), vg.MEDIA_FORMAT)
+        if medium != vg.MEDIA_FORMAT:
+            self._store_medium(medium)  # Picking a CD by hand says a CD is playing.
         self._stop_follow()  # Whatever was followed before.
         self._follow_played = {}
         self._set_tracklist(match)
@@ -1426,9 +1496,6 @@ class VinylEngine:
         self._load_lengths(match)
         self.off_collection.on_collection_track(is_new=True)
         self._presence = self._spin = None  # The previous record's activity no longer applies.
-        medium = media_format.for_release(match.get("format_str", ""), vg.MEDIA_FORMAT)
-        if medium != vg.MEDIA_FORMAT:
-            self._store_medium(medium)  # Picking a CD by hand says a CD is playing.
         label = f"{match.get('artist', '')} - {match.get('title', '')}"
         self.log(f"[Lock] Locked to '{label}'. Other releases are ignored.")
         if track_index is not None:
@@ -1499,6 +1566,8 @@ class VinylEngine:
 
     # ---- start / stop / sample ------------------------------------------------------------------
     def start_listening(self) -> dict:
+        if self._playing_files():
+            return {"ok": False, "error": "Choose Vinyl, CD or Cassette to listen to a record."}
         if self.worker_thread and self.worker_thread.is_alive():
             return {"ok": False, "error": "Already listening (or still stopping)."}
         self.stop_event.clear()
@@ -1528,17 +1597,45 @@ class VinylEngine:
         return {"ok": True}
 
     def shutdown(self) -> None:
+        self.files.leave()
         self.stop_event.set()
         self.wake_event.set()
 
     def _run_async_worker(self) -> None:
-        asyncio.run(self._listen_loop())
+        done = threading.Event()
+        threading.Thread(target=self.watch_tempo, args=(done,), daemon=True).start()
+        try:
+            asyncio.run(self._listen_loop())
+        finally:
+            done.set()
+
+    async def _pause(self, rpc) -> None:
+        """Between two samples. The input stays open, so that the wave and the tempo go on."""
+        if vg.LISTEN_INTERVAL_SEC and not self._input_fault:
+            try:
+                with self.inputs.use() as row, vg.open_capture(row["index"], self.tempo.add, self.on_level):
+                    self._signal_starts(row)
+                    await self._wait(rpc, vg.LISTEN_INTERVAL_SEC)
+                return
+            except vg.InputError as e:
+                self._input_failed(e)
+        await self._wait(rpc, vg.LISTEN_INTERVAL_SEC or (1 if self._input_fault else 0))  # A broken input fails at once.
+
+    async def _wait(self, rpc, seconds: int) -> None:
+        for _ in range(seconds * 4):
+            if self.stop_event.is_set() or self.wake_event.is_set():
+                break
+            if self.inputs.interrupted() or self.inputs.changed():
+                break  # Another input was chosen, or something was plugged in.
+            if await self._flush_queued_rpc(rpc):
+                self._presence_active = True
+            await asyncio.sleep(0.25)
 
     # ---- the detection state machine (moved verbatim from VinylScrobblerGUI._listen_loop) -------
     async def _listen_loop(self) -> None:
         shazam = Shazam()
         rpc = DiscordLink(
-            lambda: vg.connect_discord_rpc(vg.DISCORD_APP_ID, log_fn=self.log), self.log, self._set_discord
+            lambda: vg.connect_discord_rpc(vg.DISCORD_APP_ID, log_fn=self.log), self.log, self.set_discord
         )
         last_detected_ts = 0.0
         self._presence_active = False
@@ -1594,6 +1691,8 @@ class VinylEngine:
                     learned = await asyncio.to_thread(
                         self._match_learned, samples, vote and (vote[0], vote[1], began - vote[2])
                     )
+                    if self._playing_files():
+                        break  # Chosen meanwhile.
                     if self._follow is None and learned and self._learned_hit(*learned, began):
                         if wav_path and os.path.exists(wav_path):
                             os.remove(wav_path)
@@ -1602,6 +1701,8 @@ class VinylEngine:
                     self._learned_vote = None
 
                 detected = await vg.identify_track(shazam, wav_path, self.log) if wav_path else None
+                if self._playing_files():
+                    break  # Chosen meanwhile.
                 if self._follow is not None:
                     continue  # The user clicked a track meanwhile, which outranks this answer.
 
@@ -1747,15 +1848,7 @@ class VinylEngine:
                         self.log("[Session] Cleared the last track due to inactivity.")
 
                 self.wake_event.clear()
-                pause = vg.LISTEN_INTERVAL_SEC or (1 if self._input_fault else 0)  # A broken input fails at once.
-                for _ in range(pause):
-                    if self.stop_event.is_set() or self.wake_event.is_set():
-                        break
-                    if self.inputs.interrupted() or self.inputs.changed():
-                        break  # Another input was chosen, or something was plugged in.
-                    if await self._flush_queued_rpc(rpc):
-                        self._presence_active = True
-                    await asyncio.sleep(1)
+                await self._pause(rpc)
 
         except Exception as e:
             self.log(f"[Error] {e}")
@@ -1766,6 +1859,6 @@ class VinylEngine:
             self._stop_follow()
             self._presence_active = False
             self._level_db = FLAT_DB  # Meter goes flat when idle.
-            self.discord_state = "idle"
-            self.publish_services()
+            if not self.files.on_discord():  # It may have taken over already.
+                self.set_discord("idle")
             self._set_status("idle")

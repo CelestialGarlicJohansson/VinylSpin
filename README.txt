@@ -73,7 +73,27 @@
    Only fingerprints are saved, never audio. To choose where they are kept, open
    "Settings" and look for "Album Learning".
 
-5c. SESSION LOG
+5c. PLAY MUSIC FILES
+   To play music that is on your PC, such as a Bandcamp download, choose "Files" under
+   the album art. Click "Open Folder" and choose the album, or drop the folder on the
+   window. If the download is a zip file, extract it first.
+
+   A track is scrobbled once you have heard half of it or 4 minutes. Skipping ahead does
+   not count as listening. FLAC, MP3, AAC (.m4a), OGG, Opus, and WAV work. AIFF, Apple
+   Lossless, and WMA do not.
+
+5d. BPM AND SET LIST
+   The BPM above the sound wave is the speed of the music as it plays now. It appears
+   about 10 to 15 seconds after a steady beat begins. If it shows 87 and you count 174,
+   click the number to switch.
+
+   "Set List" above the tracklist opens a text file of everything you played in this
+   session, with the time and BPM of each track. A new list begins when you open
+   VinylSpin, or after four hours without a track. Records that are not in your Discogs
+   collection are added once you click "Scrobble this album". For earlier sessions, open
+   "Settings", click "Open Data Folder", and look in "setlists".
+
+5e. SESSION LOG
    Each run writes a text log to %APPDATA%\VinylSpin\logs. Open that folder to review
    a session. Each file name includes the time the run started.
 

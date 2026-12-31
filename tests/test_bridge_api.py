@@ -10,6 +10,7 @@ _TMP = tempfile.mkdtemp(prefix="vinylspin_api_test_")
 os.environ["APPDATA"] = _TMP
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import vinyl_api  # noqa: E402
 import vinyl_gui as vg  # noqa: E402
 
@@ -20,6 +21,7 @@ class FakeEngine:
     def __init__(self, emit):
         self.emit_cb = emit
         self.status = "idle"
+        self.files = mock.Mock(**{"state.return_value": None})
         self.tracklist = None
         self.collection = []
         self.logs: list[str] = []
@@ -99,6 +101,51 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(vinyl_api.is_allowed_url("file:///C:/Windows/system32"))
         self.assertFalse(vinyl_api.is_allowed_url("javascript:alert(1)"))
         self.assertFalse(self.api.open_url("https://evil.example.com/")["ok"])
+
+    def test_dropped_files_are_opened_and_a_problem_is_logged(self):
+        files, log = self.api._engine.files, mock.Mock()
+        self.api._engine.log = log
+        files.open.return_value = {"ok": True}
+        self.api._on_drop({"dataTransfer": {"files": [{"name": "x"}, {"pywebviewFullPath": "C:\\Music\\a.flac"}]}})
+        files.open.assert_called_once_with(["C:\\Music\\a.flac"])
+        log.assert_not_called()
+        files.open.return_value = {"ok": False, "error": "There is no music in there."}
+        self.api._on_drop({"dataTransfer": {"files": [{"pywebviewFullPath": "C:\\a.txt"}]}})
+        log.assert_called_once_with("[!] There is no music in there.")
+        self.api._on_drop({"dataTransfer": None})  # A piece of text was dropped.
+        self.assertEqual(files.open.call_count, 2)
+
+    def test_open_music_folder(self):
+        files = self.api._engine.files
+        self.api._window = mock.Mock()
+        choose = self.api._window.create_file_dialog
+        with mock.patch.dict(sys.modules, {"webview": mock.Mock()}), mock.patch.object(vinyl_api, "set_key") as set_key, \
+                mock.patch.dict(os.environ, {"MUSIC_FOLDER": ""}):
+            choose.return_value = None  # Cancelled.
+            self.assertEqual(self.api.open_music_folder(), {"ok": True, "opened": False})
+            choose.return_value = ("C:\\Music\\Ulver",)
+            files.open.return_value = {"ok": False, "error": "no"}
+            self.assertEqual(self.api.open_music_folder(), {"ok": False, "error": "no", "opened": False})
+            set_key.assert_not_called()
+            files.open.return_value = {"ok": True}
+            self.assertEqual(self.api.open_music_folder(), {"ok": True, "opened": True})
+            self.assertEqual(set_key.call_args.args[1:], ("MUSIC_FOLDER", "C:/Music"))
+            choose.side_effect = OSError("gone")
+            self.assertFalse(self.api.open_music_folder()["ok"])
+
+    def test_the_volume_is_kept_for_the_next_time(self):
+        with mock.patch.object(vinyl_api, "set_key") as set_key, mock.patch.dict(os.environ):
+            os.environ.pop("PLAYER_VOLUME", None)
+            self.assertEqual(self.api.get_state()["volume"], "100")
+            for percent, kept in ((40, "40"), (0, "0"), (900, "100")):
+                self.api.set_volume(percent)
+                self.assertEqual((set_key.call_args.args[2], self.api.get_state()["volume"]), (kept, kept))
+
+    def test_reports_of_the_player_with_nonsense_are_refused(self):
+        self.api._engine.files.report.return_value = {"ok": True}
+        self.assertTrue(self.api.report_playing("tick", 1, None, 200)["ok"])
+        self.api._engine.files.report.assert_called_once_with("tick", 1, 0.0, 200.0)
+        self.assertFalse(self.api.report_playing("tick", None)["ok"])
 
     def test_validate_settings(self):
         self.assertIsNone(vinyl_api.validate_settings({"RECORD_SECONDS": "12"}))

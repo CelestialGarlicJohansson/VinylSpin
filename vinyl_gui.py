@@ -89,9 +89,10 @@ LISTEN_INTERVAL_SEC = int(os.getenv("LISTEN_INTERVAL_SEC", "15"))
 RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "12"))
 INACTIVITY_TIMEOUT_SEC = int(os.getenv("INACTIVITY_TIMEOUT_SEC", "1500"))
 SCROBBLE_COOLDOWN_SEC = int(os.getenv("SCROBBLE_COOLDOWN_SEC", "240"))
-MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))  # What is playing: vinyl | cd | cassette
+MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))  # What is playing: vinyl | cd | cassette | files
 ALBUM_PRINTS_DIR = os.getenv("ALBUM_PRINTS_DIR", "").strip()  # Folder of the learned albums; empty = DEFAULT_PRINTS_DIR
 UI_SKIN = os.getenv("UI_SKIN", "").strip()  # Colors of the window. ui/app.js knows the names and has the default.
+BPM_COUNT = os.getenv("BPM_COUNT", "").strip()  # How to count when 87 and 174 BPM both fit: slow | fast | empty = guess
 SHOW_GUIDE = os.getenv("SHOW_GUIDE", "1").strip() != "0"  # Tutorial on the main screen while nothing is playing
 LISTENBRAINZ_TIMEOUT_SEC = 20  # Submits timed out at 10 s during live spins.
 LISTENBRAINZ_MAX_ATTEMPTS = 2  # One retry for timeouts, connection errors, and 5xx only.
@@ -108,7 +109,7 @@ def reload_config() -> None:
     global DISCOGS_USERNAME, DISCOGS_TOKEN, DISCORD_APP_ID, LISTENBRAINZ_TOKEN
     global LASTFM_API_KEY, LASTFM_API_SECRET, LASTFM_SESSION_KEY
     global LISTEN_INTERVAL_SEC, RECORD_SECONDS, INACTIVITY_TIMEOUT_SEC, SCROBBLE_COOLDOWN_SEC, USER_AGENT
-    global MEDIA_FORMAT, ALBUM_PRINTS_DIR, UI_SKIN, SHOW_GUIDE
+    global MEDIA_FORMAT, ALBUM_PRINTS_DIR, UI_SKIN, SHOW_GUIDE, BPM_COUNT
 
     load_dotenv(ENV_PATH, override=True)
     DISCOGS_USERNAME = os.getenv("DISCOGS_USERNAME", "").strip()
@@ -127,6 +128,7 @@ def reload_config() -> None:
     MEDIA_FORMAT = media_format.clean_key(os.getenv("MEDIA_FORMAT"))
     ALBUM_PRINTS_DIR = os.getenv("ALBUM_PRINTS_DIR", "").strip()
     UI_SKIN = os.getenv("UI_SKIN", "").strip()
+    BPM_COUNT = os.getenv("BPM_COUNT", "").strip()
     SHOW_GUIDE = os.getenv("SHOW_GUIDE", "1").strip() != "0"
     USER_AGENT = "VinylSpin/1.0 ( https://github.com/CelestialGarlicJohansson/VinylSpin )"
 
@@ -1443,8 +1445,10 @@ def submit_listenbrainz(
     album_artist: str = "",
     release_id=None,
     listened_at: int | None = None,
+    file_info: dict | None = None,
 ) -> bool:
-    """Submit one listen. ``listened_at`` is when the track was heard (default: now)."""
+    """Submit one listen. ``listened_at`` is when the track was heard (default: now). ``file_info`` is for a music file
+    that this app played: more about the track, in ListenBrainz' own terms."""
     if not LISTENBRAINZ_TOKEN:
         return False
     track_metadata = {
@@ -1452,7 +1456,10 @@ def submit_listenbrainz(
         "track_name": track,
         "release_name": album,
     }
-    additional_info = {"music_service": "discogs.com", "submission_client": "VinylSpin"}
+    if file_info is None:
+        additional_info = {"music_service": "discogs.com", "submission_client": "VinylSpin"}
+    else:
+        additional_info = {"media_player": "VinylSpin", "submission_client": "VinylSpin", **file_info}
     if album_artist:
         additional_info["release_artist_name"] = album_artist  # ListenBrainz matches releases on artist context.
     release_mbid = None
@@ -1464,10 +1471,11 @@ def submit_listenbrainz(
         if release_mbid:
             additional_info["release_mbid"] = release_mbid
     track_metadata["additional_info"] = additional_info
-    log_fn(
-        f"[ListenBrainz] Release context for '{artist} - {track}': "
-        f"discogs_release_id={release_id or 'none'}, release_mbid={release_mbid or 'none'}"
-    )
+    if file_info is None:
+        log_fn(
+            f"[ListenBrainz] Release context for '{artist} - {track}': "
+            f"discogs_release_id={release_id or 'none'}, release_mbid={release_mbid or 'none'}"
+        )
     # One listened_at for every attempt, so a retry never shifts the timestamp.
     listened_at = int(time.time()) if listened_at is None else int(listened_at)
     payload = {
@@ -1553,15 +1561,23 @@ def record_audio_snippet(
     log_fn=print,
     level_fn=None,
     should_abort=None,
+    on_sound=None,
 ) -> tuple[str | None, np.ndarray | None, float, float]:
     """Record a snippet, measure signal levels, normalize it, and write a 16-bit WAV.
 
     ``level_fn(rms_db)`` (optional) is called ~20x/s during capture for a live meter; ``should_abort()``
-    (optional) ends the capture early (returns the silent result). Raises InputError if no sound data arrives.
+    (optional) ends the capture early (returns the silent result). ``on_sound(block)`` (optional) gets the sound as it
+    comes in. Raises InputError if no sound data arrives.
     """
     total = int(seconds * sample_rate)
     blocks: list[np.ndarray] = []
-    with open_capture(device_index, blocks.append, level_fn, sample_rate):
+
+    def keep(block: np.ndarray) -> None:
+        blocks.append(block)
+        if on_sound is not None:
+            on_sound(block)
+
+    with open_capture(device_index, keep, level_fn, sample_rate):
         count, since = 0, time.monotonic()
         while sum(map(len, blocks)) < total:
             if should_abort is not None and should_abort():

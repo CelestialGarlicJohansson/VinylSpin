@@ -11,6 +11,7 @@ from unittest import mock
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_follow_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import numpy as np  # noqa: E402
 
 import vinyl_engine  # noqa: E402

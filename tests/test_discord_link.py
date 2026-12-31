@@ -9,6 +9,7 @@ from unittest import mock
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_discord_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 from pypresence.exceptions import DiscordNotFound, InvalidPipe, PipeClosed, ServerError  # noqa: E402
 
 import discord_link  # noqa: E402

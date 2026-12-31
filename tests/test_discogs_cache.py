@@ -11,6 +11,7 @@ _TMP_APPDATA = tempfile.mkdtemp(prefix="vinylspin_test_")
 os.environ["APPDATA"] = _TMP_APPDATA
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import vinyl_gui as vg  # noqa: E402
 
 

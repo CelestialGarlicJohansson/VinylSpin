@@ -12,6 +12,7 @@ os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_learn_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import numpy as np  # noqa: E402
 
 import vinyl_engine  # noqa: E402
@@ -86,7 +87,7 @@ class LearningTests(unittest.TestCase):
             yield
             self.on_block = None
 
-        def record(_dev, seconds, _rate, _log, _level, should_abort):
+        def record(_dev, seconds, _rate, _log, _level, should_abort, on_sound=None):
             start = self.now
             while self.now < start + seconds:
                 self.advance(0.25)

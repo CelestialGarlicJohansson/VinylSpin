@@ -9,6 +9,7 @@ os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_media_test_")
 os.environ.pop("MEDIA_FORMAT", None)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import engine_helpers as eh  # noqa: E402
 import media_format as mf  # noqa: E402
 import vinyl_engine  # noqa: E402

@@ -8,6 +8,7 @@ from unittest import mock
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_off_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import vinyl_engine  # noqa: E402
 import vinyl_gui as vg  # noqa: E402
 from off_collection import OffCollectionState  # noqa: E402

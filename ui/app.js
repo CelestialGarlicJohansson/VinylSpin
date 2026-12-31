@@ -3,9 +3,8 @@
    window.pywebview.api.* and every update arrives via VinylBridge.onEvent().
    Opened in a plain browser there is no backend, so a tiny mock (see the
    bottom of this file) stands in so the layout can still be reviewed.
-   There are no playback controls: VinylSpin listens to a record, it does
-   not play audio, and the Discogs cache has no track durations, so the
-   Now Spinning clock shows elapsed time since the last detection.
+   VinylSpin listens to a record. Only music files are played here, by
+   player.js: state.medium is 'files' then, and nothing is listened to.
    ========================================================================== */
 (function () {
   'use strict';
@@ -24,7 +23,8 @@
   var MEDIUM_ICONS = {
     vinyl: '<g class="turns"><circle cx="24" cy="24" r="21" class="fill"/><circle cx="24" cy="24" r="21"/><path d="M24 9a15 15 0 0 1 15 15M24 39A15 15 0 0 1 9 24M24 14a10 10 0 0 1 10 10M24 34a10 10 0 0 1-10-10"/><circle cx="24" cy="24" r="6" class="solid"/></g>',
     cd: '<g class="turns"><circle cx="24" cy="24" r="21"/><path d="m27.5 17.5 7-12.500a21 21 0 0 1 8 8L30.5 20.500ZM20.5 30.500l-7 12.500a21 21 0 0 1-8-8L17.5 27.500Z" class="fill"/><circle cx="24" cy="24" r="7.5"/><circle cx="24" cy="24" r="2.5"/></g>',
-    cassette: '<rect x="3" y="9" width="42" height="30" rx="4" class="fill"/><rect x="3" y="9" width="42" height="30" rx="4"/><path d="m12 39 3-7h18l3 7M10 15h28"/><g class="turns"><circle cx="16" cy="24" r="4.5"/><path d="M16 19.500v9"/></g><g class="turns"><circle cx="32" cy="24" r="4.5"/><path d="M32 19.500v9"/></g><path d="M22 24h4"/>'
+    cassette: '<rect x="3" y="9" width="42" height="30" rx="4" class="fill"/><rect x="3" y="9" width="42" height="30" rx="4"/><path d="m12 39 3-7h18l3 7M10 15h28"/><g class="turns"><circle cx="16" cy="24" r="4.5"/><path d="M16 19.500v9"/></g><g class="turns"><circle cx="32" cy="24" r="4.5"/><path d="M32 19.500v9"/></g><path d="M22 24h4"/>',
+    files: '<path d="M9 4h20l10 10v30H9Z" class="fill"/><path d="M9 4h20l10 10v30H9ZM29 4v10h10"/><path d="M20 35V23l10-2.500V32"/><circle cx="17.500" cy="35" r="2.500" class="solid"/><circle cx="27.500" cy="32" r="2.500" class="solid"/>'
   };
 
   /* ---------- Helpers ---------- */
@@ -37,6 +37,8 @@
   }
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
   function fmt(s) { s = Math.max(0, Math.floor(s)); return pad2(Math.floor(s / 60)) + ':' + pad2(s % 60); }
+  function clock(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ':' + pad2(s % 60); }
+  function dash() { return Array.prototype.filter.call(arguments, Boolean).join(' \u2014 '); }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 
   /* ---------- State ---------- */
@@ -64,8 +66,12 @@
   };
   var bridge = null;       // real pywebview api, or the mock
   var peekTimer = null;
+  var player = null;       // plays music files (player.js)
 
   function listening() { return state.status === 'listening'; }
+  function filesMode() { return state.medium === 'files'; }
+  function playing() { return filesMode() && player.state().playing; }
+  function live() { return filesMode() ? playing() : listening(); }   // There is sound to show.
   function tracks() { return state.tl ? state.tl.tracks : []; }
   function sides() { return state.tl ? state.tl.sides : []; }
   function skey(i) { return (state.tl ? state.tl.release_id : '') + ':' + i; }
@@ -168,7 +174,7 @@
   function activeSide() { return state.cur >= 0 && tracks()[state.cur] ? tracks()[state.cur].side : (sides()[0] || ''); }
 
   function statusFor(t) {
-    if (t.i === state.cur) { return { cls: 'st-now', text: listening() ? 'Now Spinning \u25C0' : 'Last detected' }; }
+    if (t.i === state.cur) { return { cls: 'st-now', text: filesMode() ? (playing() ? 'Playing \u25C0' : 'Paused') : listening() ? 'Now Spinning \u25C0' : 'Last detected' }; }
     if (state.scrobbled[skey(t.i)]) { return { cls: 'st-scrobbled', text: 'Scrobbled \u2713' }; }
     return { cls: 'st-upcoming', text: '' };
   }
@@ -230,10 +236,10 @@
       row.appendChild(cell);
       row.appendChild(el('td', 'col-status ' + st.cls, st.text));
       row.addEventListener('click', function () { selectRow(t.i); });
-      row.addEventListener('dblclick', function () { manualMatch(t.i); });
+      row.addEventListener('dblclick', function () { useTrack(t.i); });
       row.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter') { e.preventDefault(); manualMatch(t.i); }
-        else if (e.key === ' ') { e.preventDefault(); selectRow(t.i); }
+        if (e.key === 'Enter') { e.preventDefault(); useTrack(t.i); }
+        else if (e.key === ' ' && !filesMode()) { e.preventDefault(); selectRow(t.i); }   // Files: play or pause, see bind().
       });
       body.appendChild(row);
     });
@@ -318,6 +324,7 @@
     if (state.locked && listening() && !t) { return 'Not found yet? Make the window taller and double-click the track that is playing.'; }
     if (next) { return 'Next' + (next.side !== t.side ? ' on ' + next.side : '') + ': ' + next.pos + '. ' + next.title; }
     if (t) { return 'Last track'; }
+    if (filesMode()) { return state.tl ? '' : 'Open a folder with music, or drop it on this window.'; }
     return state.now || state.off ? '' : listening() ? 'Play your music. VinylSpin finds it by itself.' : 'Press Start and play your music.';
   }
 
@@ -325,12 +332,13 @@
     var now = activeSide();
     var known = now && state.cur >= 0;   // before that, the first side is only a guess
     $('sideBadge').textContent = now;
-    $('sideBadge').hidden = !known;
+    $('sideBadge').hidden = !known || (filesMode() && sides().length < 2);
     var heard = state.now || (state.unmatched && state.unmatched.waiting);
     var chip = $('sideChip');
-    var none = state.looking ? 'Looking up the tracklist\u2026' : heard ? 'No tracklist found' : 'Waiting for a detection';
-    $('tabs').setAttribute('data-empty', state.looking || heard ? none : 'No tracklist yet');
+    var none = filesMode() ? 'No music open' : state.looking ? 'Looking up the tracklist\u2026' : heard ? 'No tracklist found' : 'Waiting for a detection';
+    $('tabs').setAttribute('data-empty', filesMode() ? 'Open a folder with music, or drop it on this window' : state.looking || heard ? none : 'No tracklist yet');
     chip.textContent = !now ? none
+      : filesMode() && !state.peek ? (known ? 'Track ' + (state.cur + 1) + ' of ' : 'Tracks: ') + tracks().length
       : !known && !state.peek ? (state.unmatched ? 'Waiting for your answer' : state.now ? 'Track not on this list' : 'Waiting for a track')
       : state.peek ? 'Viewing ' + state.side + ' \u00B7 now on ' + now
       : 'Now on ' + now + ' \u00B7 auto-follow';
@@ -344,7 +352,7 @@
     for (var k = 0; k < tabs.length; k++) {
       var isNow = tabs[k].dataset.side === now && state.cur >= 0;
       tabs[k].classList.toggle('is-now', isNow);
-      if (isNow) { tabs[k].title = 'Now spinning'; } else { tabs[k].removeAttribute('title'); }
+      if (isNow) { tabs[k].title = filesMode() ? 'Now playing' : 'Now spinning'; } else { tabs[k].removeAttribute('title'); }
     }
   }
   function setSide(side) {
@@ -399,6 +407,19 @@
       updateSideUI();
       return;
     }
+    if (!n && filesMode()) {
+      $('nowHead').textContent = 'Now Playing';
+      $('nowTitle').textContent = 'Nothing playing yet';
+      $('nowAlbum').textContent = state.tl ? dash(state.tl.artist, state.tl.title) : '';
+      $('nowSub').textContent = state.tl ? 'Press Start, or double-click a track.' : 'Open a folder with music, or drop it on this window.';
+      $('discogsLink').hidden = true;
+      $('metaFormat').textContent = '\u2014';
+      $('metaMatch').textContent = 'Source: Your files';
+      setArt(state.cover);
+      document.title = 'VinylSpin';
+      updateSideUI();
+      return;
+    }
     if (!n) {
       var waiting = state.locked;   // the lock badge has no album name, so it is always shown here
       $('nowHead').textContent = 'Now Spinning';
@@ -413,22 +434,22 @@
       updateSideUI();
       return;
     }
-    $('nowHead').textContent = 'Now Spinning: ' + n.artist + ' \u2014 ' + n.track;
+    $('nowHead').textContent = (filesMode() ? 'Now Playing: ' : 'Now Spinning: ') + dash(n.artist, n.track);
     $('nowTitle').textContent = n.track;
-    $('nowAlbum').textContent = n.artist + ' \u2014 ' + n.album + (n.year ? ' (' + n.year + ')' : '');
-    $('nowSub').textContent = (t ? t.side + ', Track ' + t.pos : '');
+    $('nowAlbum').textContent = dash(n.artist, n.album) + (n.year ? ' (' + n.year + ')' : '');
+    $('nowSub').textContent = !t ? '' : (filesMode() && sides().length < 2 ? '' : t.side + ', ') + 'Track ' + t.pos;
     var link = $('discogsLink');
     link.hidden = !n.discogs_url;
     link.dataset.url = n.discogs_url || '';
     $('discogsText').textContent = (n.closest_match ? 'Closest match on Discogs (#' : 'View release on Discogs (#') + n.release_id + ')';
     $('metaFormat').textContent = n.format || '\u2014';
-    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', learned: 'Learned album', manual: 'Manual match', follow: 'Following the album' }[n.source] || n.source || '\u2014');
+    $('metaMatch').textContent = 'Source: ' + ({ shazam: 'Shazam', learned: 'Learned album', manual: 'Manual match', follow: 'Following the album', files: 'Your files' }[n.source] || n.source || '\u2014');
     setArt(n.art_url);   // skins never touch the art
-    document.title = (listening() ? '\u25CF ' : '') + n.track + ' \u2014 VinylSpin';
+    document.title = (live() ? '\u25CF ' : '') + n.track + ' \u2014 VinylSpin';
     updateSideUI();
   }
 
-  /* ---------- What is playing: vinyl, CD, cassette ---------- */
+  /* ---------- What is playing: vinyl, CD, cassette, files ---------- */
   function renderMedium() {
     var box = $('medium');
     box.textContent = '';
@@ -450,9 +471,59 @@
   function pickMedium(key) { if (key !== state.medium) { call('set_medium', key).then(report); } }
   function applyMedium(key) {
     var hadFocus = $('medium').contains(document.activeElement);
+    var wasFiles = filesMode();
     state.medium = key;
+    if (wasFiles && !filesMode()) { player.leave(); }
     renderMedium();
+    renderFilesMode();
     if (hadFocus) { $('medium').querySelector('[aria-checked="true"]').focus(); }
+  }
+
+  /* ---------- The player for music files ---------- */
+  function renderFilesMode() {
+    $('app').classList.toggle('is-files', filesMode());
+    setStatus(state.status);
+    renderPosition();
+  }
+  function applyFiles(d) {
+    state.cover = d.album ? d.album.covers[0] : '';
+    player.load(d.album);
+    if (d.play && d.album) { player.playAt(0); }
+  }
+  function playerChanged() {
+    if (!filesMode()) { return; }
+    if (!playing()) { setBpm(null, false); }
+    renderFilesMode();
+  }
+  var dragging = false;    // The knob of the position is held, so it does not follow the music.
+  function fillSlider(s) { s.style.setProperty('--done', 100 * s.value / s.max + '%'); }
+  function renderPosition() {
+    var s = player.state(), bar = $('seek');
+    bar.disabled = s.index < 0;
+    bar.max = Math.max(1, Math.floor(s.length));
+    if (!dragging) { bar.value = s.position; }
+    fillSlider(bar);
+    $('playedTime').textContent = clock(bar.value);
+    $('trackTime').textContent = clock(s.length);
+    bar.setAttribute('aria-valuetext', clock(bar.value) + ' of ' + clock(s.length));
+  }
+  function openFolder() {
+    call('open_music_folder').then(report);   // Opening it also starts it, see applyFiles().
+  }
+  function playFiles() { if (player.state().open) { player.resume(); } else { openFolder(); } }
+  function playOrPause() { if (playing()) { player.pause(); } else { playFiles(); } }
+  function setVolume(percent) {
+    $('volume').value = percent;
+    fillSlider($('volume'));
+    player.setVolume(percent / 100);
+  }
+  var dropTimer = null;    // "dragover" comes all the time while something is held over the window.
+  function draggedOver(e) {
+    if (Array.prototype.indexOf.call(e.dataTransfer.types, 'Files') < 0) { return; }
+    e.preventDefault();
+    $('app').classList.add('is-drop');
+    clearTimeout(dropTimer);
+    dropTimer = setTimeout(function () { $('app').classList.remove('is-drop'); }, 300);
   }
 
   /* ---------- Not in Discogs: ask before scrobbling ---------- */
@@ -489,15 +560,25 @@
 
   function setStatus(status) {
     state.status = status;
-    var on = status === 'listening';
-    $('btnStart').disabled = status !== 'idle';
+    var on = live();
+    var files = filesMode();
+    $('btnStart').disabled = files ? on : status !== 'idle';
+    $('btnStart').title = files ? 'Play' : 'Start Listening';
     $('btnStopListen').disabled = !on;
-    $('btnSample').disabled = !on;
+    $('btnStopListen').title = files ? 'Pause' : 'Stop Listening';
+    $('btnSample').disabled = !on || files;
+    $('btnPlay').classList.toggle('is-playing', on);
+    $('btnPlay').title = on ? 'Pause' : 'Play';
+    $('btnPlay').setAttribute('aria-label', $('btnPlay').title);
+    var s = player.state();
+    $('btnPrev').disabled = s.index < 0;
+    $('btnNext').disabled = s.index < 0 || s.index + 1 >= s.count;
     $('listenPill').classList.toggle('is-idle', !on);
     $('medium').classList.toggle('is-live', on);
     renderPrintsFolder();
-    $('listenText').textContent = status === 'listening' ? 'Listening' : status === 'stopping' ? 'Stopping' : 'Idle';
-    if (!on) { state.level = FLAT_DB; setSignal('idle'); }
+    $('listenText').textContent = files ? (on ? 'Playing' : s.index >= 0 ? 'Paused' : 'Idle')
+      : status === 'listening' ? 'Listening' : status === 'stopping' ? 'Stopping' : 'Idle';
+    if (!on) { state.level = FLAT_DB; setSignal('idle'); setBpm(null, false); }
     renderTracks();
     updateNow();
   }
@@ -531,7 +612,7 @@
     updateNow();
     // Not on every event: the same track again must not undo the user's scrolling.
     if (state.cur !== prevCur || side !== prevView) { showCurrentRow(); }
-    if (changed && side) {
+    if (changed && side && !filesMode()) {
       logLine('info', side + ' is now spinning \u2014 tracklist switched automatically');
       flashSide();
     }
@@ -558,6 +639,7 @@
       case 'now': state.unmatched = null; applyNow(d); break;
       case 'unmatched': state.unmatched = d; updateNow(); break;
       case 'medium': applyMedium(d.medium); break;
+      case 'files': applyFiles(d); break;
       case 'off_collection':
         renderOff(d.prompt);
         if (!d.prompt && state.unmatched) { state.unmatched = null; updateNow(); }
@@ -581,9 +663,9 @@
   }
 
   /* ---------- User actions ---------- */
-  function manualMatch(i) { call('manual_match', i).then(report); }
-  function startListening() { call('start_listening').then(report); }
-  function stopListening() { call('stop_listening').then(report); }
+  function useTrack(i) { if (filesMode()) { player.playAt(i); } else { call('manual_match', i).then(report); } }
+  function startListening() { if (filesMode()) { playFiles(); } else { call('start_listening').then(report); } }
+  function stopListening() { if (filesMode()) { player.pause(); } else { call('stop_listening').then(report); } }
   function sampleNow() { call('sample_now').then(report); }
   function syncDiscogs() { call('sync_discogs').then(report); }
 
@@ -667,7 +749,7 @@
     g.clearRect(0, 0, W, H);
     var pad = Math.max(2, Math.round(5 * dpr));
     var laneH = Math.max(dpr * 4, (H - pad * 3) / 2);
-    g.globalAlpha = listening() ? 1 : 0.35;
+    g.globalAlpha = live() ? 1 : 0.35;
     drawLane(g, feed.l, pad, laneH, W, dpr);
     drawLane(g, feed.r, pad * 2 + laneH, laneH, W, dpr);
     g.globalAlpha = 1;
@@ -676,7 +758,8 @@
     g.fillRect(clamp(px, 0, W - Math.max(1, Math.round(dpr))), 0, Math.max(1, Math.round(dpr)), H);
     if (Math.floor(now / 250) !== feed.dbTick) {
       feed.dbTick = Math.floor(now / 250);
-      $('dbReadout').textContent = listening() && state.level > FLAT_DB + 1 ? Math.round(state.level) + ' dB' : '-\u221E dB';
+      if (filesMode()) { renderPosition(); }
+      $('dbReadout').textContent = live() && state.level > FLAT_DB + 1 ? Math.round(state.level) + ' dB' : '-\u221E dB';
     }
   }
 
@@ -689,9 +772,27 @@
     $('sigState').className = s[1];
   }
 
+  // The tempo as it is heard, so it follows the pitch fader. bpm: null = not known (yet).
+  function setBpm(bpm, canFlip) {
+    var text = bpm ? bpm.toFixed(1) : '\u2013';
+    var b = $('bpmReadout');
+    if ($('bpmValue').textContent === text && b.disabled === !canFlip) { return; }
+    $('bpmValue').textContent = text;
+    b.disabled = !canFlip;
+    b.classList.toggle('is-unknown', !bpm);
+    b.title = canFlip ? 'The same beat can be counted as ' + (bpm > 125 ? bpm / 2 : bpm * 2).toFixed(1) + ' BPM. Click to switch.'
+      : bpm ? 'Speed of the music as it plays now' : 'Shows the speed once a steady beat was heard for about 10 seconds';
+  }
+  function flipBpm() { call('flip_bpm').then(function (r) { if (report(r).ok) { setBpm(r.bpm, r.bpm_flip); } }); }
+
   // Poll the level ~20x/s while listening (one cheap call; no event per audio block).
   var polling = false;
   function pollLevel() {
+    if (playing()) {
+      state.level = player.level();
+      setSignal(state.level > FLAT_DB ? 'active' : 'silent');
+      return;
+    }
     if (polling || !listening()) { return; }
     polling = true;
     call('get_level').then(function (r) {
@@ -699,6 +800,7 @@
       if (!listening()) { return; }   // stopped meanwhile
       state.level = r && typeof r.db === 'number' ? r.db : FLAT_DB;
       setSignal(r && r.signal);
+      setBpm(r && r.bpm, r && r.bpm_flip);
     });
   }
 
@@ -958,7 +1060,7 @@
     if (guideOpener) { guideOpener.focus(); }
   }
   function renderTeach() {
-    var on = state.showGuide && !state.tl && !state.now && !state.unmatched && !state.off && !state.looking;
+    var on = state.showGuide && !filesMode() && !state.tl && !state.now && !state.unmatched && !state.off && !state.looking;
     if (on === !$('teach').hidden) { return; }
     $('teach').hidden = !on;
     $('tabs').hidden = $('trackPanel').hidden = on;
@@ -1088,6 +1190,21 @@
     on('btnSample', 'click', sampleNow);
     on('btnSync', 'click', syncDiscogs);
     on('btnRefresh', 'click', function () { call('refresh_inputs').then(function (r) { if (r && r.items) { fillInputs(r); } }); });
+    on('btnOpenFolder', 'click', openFolder);
+    on('btnPrev', 'click', player.previous);
+    on('btnPlay', 'click', playOrPause);
+    on('btnNext', 'click', player.next);
+    on('seek', 'input', function () { dragging = true; renderPosition(); });
+    on('seek', 'change', function () { dragging = false; player.seek(Number($('seek').value)); });
+    on('volume', 'input', function () { setVolume(Number($('volume').value)); });
+    on('volume', 'change', function () { call('set_volume', Number($('volume').value)); });
+    // The space bar plays and pauses, except where it already does something.
+    document.addEventListener('keydown', function (e) {
+      if (e.key === ' ' && filesMode() && !e.target.closest('button, input, select, a, summary, dialog')) { e.preventDefault(); if (!e.repeat) { playOrPause(); } }
+    });
+    // Python opens what is dropped, because only it learns where the files are. Without this, the browser would open them.
+    window.addEventListener('dragover', draggedOver);
+    window.addEventListener('drop', function (e) { e.preventDefault(); });
     on('inputSelect', 'change', function (e) { call('select_input', e.target.value).then(report); });
     on('btnFollow', 'click', followNow);
     on('setSkin', 'change', function (e) { setSkin(e.target.value); });
@@ -1114,6 +1231,8 @@
 
     on('lnkInfo', 'click', function () { var n = state.now; if (n && n.discogs_url) { openLink(n.discogs_url); } else { logLine('info', 'No active release yet'); } });
     on('lnkMatch', 'click', function () { logLine('info', 'Manual match: double-click a track in the list to confirm it'); });
+    on('bpmReadout', 'click', flipBpm);
+    on('btnSetList', 'click', function () { call('open_set_list').then(report); });
     on('lnkLastfm', 'click', function () { call('open_lastfm_profile').then(report); });
     on('discogsLink', 'click', function (e) { e.preventDefault(); openLink(this.dataset.url); });
     on('btnCoffee', 'click', function (e) { e.preventDefault(); openLink(state.coffeeUrl || 'https://buymeacoffee.com/CelestialGarlic'); });
@@ -1183,6 +1302,10 @@
     fillInputs(s.inputs || {});
     applyServices(s.services);
     state.coffeeUrl = s.coffee_url || '';
+    state.media = s.media || [];
+    state.medium = s.medium || '';
+    setVolume(Number(s.volume || 100));
+    applyFiles({ album: s.files });
     state.scrobbled = {};
     state.locked = state.learned = s.locked || null;
     state.tl = s.tracklist || null;
@@ -1195,10 +1318,9 @@
     applySync(s.sync || { running: false });
     setMissingCount(s.missing_count);
     renderOff(s.off_collection);
-    state.media = s.media || [];
-    state.medium = s.medium || '';
     renderMedium();
-    setStatus(s.status || 'idle');
+    state.status = s.status || 'idle';
+    renderFilesMode();
   }
 
   function start(api) {
@@ -1210,6 +1332,12 @@
 
   function init() {
     setSkin();
+    player = window.FilePlayer({
+      tell: function (kind, i, at, length) { return call('report_playing', kind, i, at, length); },
+      tempo: function (r) { if (r && r.ok) { setBpm(r.bpm, r.bpm_flip); } },
+      sound: function (data, rate) { call('send_sound', data, rate); },
+      changed: playerChanged
+    });
     buildGuides();
     bind();
     window.VinylBridge = { onEvent: onEvent };
@@ -1237,16 +1365,33 @@
       var level = FLAT_DB;
       var medium = 'vinyl';
       var learned = 3;
+      var fast = false;
       function lockInfo() { return { release_id: 1, artist: tl.artist, title: tl.title, art_url: '', waiting: true, learned: learned, total: tl.tracks.length, available: true }; }
+      // Three tracks of silence, long enough to see the player at work.
+      var silence = 'data:audio/wav;base64,' + btoa('RIFF\x24\x71\x02\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x40\x1f\x00\x00\x01\x00\x08\x00data\x00\x71\x02\x00' + new Array(160001).join('\x80'));
+      var files = { release_id: 'files:1', artist: 'DJ Meowgaphone', title: 'Nine Lives', year: '2026', sides: ['Album'], tracks: ['Intro: Can Opener', '3 AM Zoomies', 'Knock It Off the Table'].map(function (t, i) { return { i: i, side: 'Album', pos: String(i + 1), title: t }; }) };
+      function openFiles() {
+        emit({ event: 'files', data: { play: true, album: { id: files.release_id, covers: ['demo-cover.svg'], tracks: files.tracks.map(function (t) { return { url: silence, title: t.title, artist: files.artist, album: files.title, length: 20 }; }) } } });
+        emit({ event: 'cleared', data: {} });
+        emit({ event: 'tracklist', data: { tracklist: files } });
+        return { ok: true, opened: true };
+      }
       var samples = 0;   // every second Sample Now shows the "not in Discogs" card
       setInterval(function () { level = status === 'listening' ? -30 + Math.random() * 14 : FLAT_DB; }, 80);
       function svc() { var on = status === 'listening'; return { lastfm: { on: true, text: 'Last.fm: Scrobbling' }, listenbrainz: { on: true, text: 'ListenBrainz: Scrobbling' }, discord: { on: on, text: on ? 'Discord RPC: Active' : 'Discord RPC: Idle' } }; }
       function ok() { return { ok: true }; }
       return {
-        ready: function () { return { inputs: { items: [{ id: '2', label: 'Line In (Behringer UCA202)', group: 'Line-In' }, { id: '1', label: 'Microphone Array (Realtek Audio)', group: 'Microphones and other inputs' }, { id: '0', label: 'Windows default input', group: 'Microphones and other inputs' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, skin: '', show_guide: true, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
+        ready: function () { return { inputs: { items: [{ id: '2', label: 'Line In (Behringer UCA202)', group: 'Line-In' }, { id: '1', label: 'Microphone Array (Realtek Audio)', group: 'Microphones and other inputs' }, { id: '0', label: 'Windows default input', group: 'Microphones and other inputs' }], selected: '2' }, status: status, media: [{ key: 'vinyl', label: 'Vinyl' }, { key: 'cd', label: 'CD' }, { key: 'cassette', label: 'Cassette' }, { key: 'files', label: 'Files' }], medium: medium, off_collection: null, services: svc(), tracklist: null, now: null, sync: { running: false }, missing_count: 1, skin: '', show_guide: true, log: [{ time: stamp(), level: 'info', message: 'Browser preview: mock backend' }] }; },
         refresh_inputs: function () { return this.ready().inputs; },
         select_input: ok,
-        set_medium: function (key) { medium = key; emit({ event: 'medium', data: { medium: key } }); return ok(); },
+        set_medium: function (key) { medium = key; this.stop_listening(); emit({ event: 'medium', data: { medium: key } }); emit({ event: 'cleared', data: {} }); emit({ event: 'tracklist', data: { tracklist: null } }); return ok(); },
+        open_music_folder: openFiles,
+        report_playing: function (kind, i, at) {
+          if (kind === 'started') { emit({ event: 'now', data: { artist: files.artist, track: files.tracks[i].title, album: files.title, year: files.year, format: 'FLAC \u2022 24-bit / 48 kHz', release_id: null, discogs_url: null, art_url: 'demo-cover.svg', source: 'files', track_index: i, side: 'Album' } }); }
+          if (at > 10) { emit({ event: 'scrobbled', data: { release_id: files.release_id, track_index: i } }); }
+          return { ok: true, bpm: at > 3 ? 128.4 : null, bpm_flip: false };
+        },
+        send_sound: ok, set_volume: ok,
         scrobble_off_collection: function () { emit({ event: 'off_collection', data: { prompt: null } }); return ok(); },
         ignore_off_collection: function () { emit({ event: 'off_collection', data: { prompt: null } }); return ok(); },
         start_listening: function () { status = 'listening'; emit({ event: 'status', data: { state: status } }); emit({ event: 'services', data: svc() }); return ok(); },
@@ -1260,7 +1405,8 @@
         },
         manual_match: function (i) { emit({ event: 'now', data: { artist: tl.artist, track: tl.tracks[i].title, album: tl.title, year: 1973, format: 'LP, Album', release_id: 1, discogs_url: 'https://www.discogs.com/release/1', art_url: '', source: 'manual', track_index: i, side: tl.tracks[i].side } }); emit({ event: 'scrobbled', data: { release_id: 1, track_index: i } }); return ok(); },
         sync_discogs: function () { emit({ event: 'sync', data: { running: true, current: 3, total: 10, label: 'Fetching tracklists' } }); setTimeout(function () { emit({ event: 'sync', data: { running: false, count: 144, username: 'mock' } }); }, 1500); return ok(); },
-        get_level: function () { return { db: level, signal: status === 'listening' ? 'active' : 'idle' }; },
+        get_level: function () { return { db: level, signal: status === 'listening' ? 'active' : 'idle', bpm: fast ? 174.2 : 87.1, bpm_flip: true }; },
+        flip_bpm: function () { fast = !fast; return { ok: true, bpm: fast ? 174.2 : 87.1, bpm_flip: true }; },
         search_collection: function () { return [{ id: tl.release_id, artist: tl.artist, title: tl.title, year: tl.year, format: 'LP, Album' }]; },
         preview_release: function () { return tl; },
         lock_release: function () { learned = 3; emit({ event: 'tracklist', data: { tracklist: tl } }); emit({ event: 'locked', data: lockInfo() }); return ok(); },
@@ -1271,7 +1417,7 @@
         get_missing_records: function () { return [{ key: 'a', artist: 'Radiohead', album: 'OK Computer', track: 'Airbag', first_spun: '' }]; },
         remove_missing_records: function () { return { ok: true, removed: 1, rows: [] }; },
         get_settings: function () { return { values: { RECORD_SECONDS: '12', LISTEN_INTERVAL_SEC: '15', SCROBBLE_COOLDOWN_SEC: '240', DISCORD_APP_ID: '1' }, secrets: { DISCOGS_TOKEN: true }, prints: { folder: 'C:\\Users\\you\\AppData\\Roaming\\VinylSpin\\album_prints', default_folder: 'C:\\Users\\you\\AppData\\Roaming\\VinylSpin\\album_prints', picked: false, available: true } }; },
-        save_settings: ok, open_url: ok, open_data_folder: ok, open_lastfm_profile: ok, search_discogs: ok,
+        save_settings: ok, open_url: ok, open_data_folder: ok, open_lastfm_profile: ok, open_set_list: ok, search_discogs: ok,
         lastfm_begin_auth: ok, lastfm_finish_auth: function () { return { ok: true, session_key: 'mock-session-key' }; }
       };
     }

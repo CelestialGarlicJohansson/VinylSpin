@@ -9,6 +9,7 @@ from unittest import mock
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import vinyl_gui as vg  # noqa: E402
 
 
@@ -75,6 +76,13 @@ class ListenBrainzPayloadTests(unittest.TestCase):
         ):
             meta = self._submit(album_artist="Discogs Artist", release_id=12345)
         self.assertEqual(meta["additional_info"]["release_mbid"], "mb-release-uuid")
+
+    def test_a_music_file_says_what_played_it(self):
+        info = self._submit(album_artist="A", file_info={"duration_ms": 248000, "tracknumber": "3"})["additional_info"]
+        self.assertEqual(info, {
+            "media_player": "VinylSpin", "submission_client": "VinylSpin", "duration_ms": 248000, "tracknumber": "3",
+            "release_artist_name": "A",
+        })
 
 
 class ListenBrainzRetryTests(unittest.TestCase):

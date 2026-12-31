@@ -8,6 +8,7 @@ from pathlib import Path
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import vinyl_gui as vg  # noqa: E402
 
 

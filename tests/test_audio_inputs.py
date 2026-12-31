@@ -13,6 +13,7 @@ from unittest import mock
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="vinylspin_inputs_test_")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import offline  # noqa: E402,F401 - before vinyl_gui
 import numpy as np  # noqa: E402
 from dotenv import dotenv_values  # noqa: E402
 
@@ -545,13 +546,49 @@ class ListeningTests(InputCase):
         with mock.patch.object(vg, "LISTEN_INTERVAL_SEC", 10**6):  # Without a reason, this pause does not end.
             self.start()
             time.sleep(0.2)
-            self.assertEqual((self.pc.used, self.pc.open), ([SCARLETT], []))
+            self.assertEqual((self.pc.used, self.pc.open), ([SCARLETT] * 2, [SCARLETT]))  # Opened again for the pause.
             self.api.select_input(HEADSET)
-            self.wait_for(lambda: self.pc.used == [SCARLETT, HEADSET], 1)
+            self.wait_for(lambda: self.pc.used[:3] == [SCARLETT, SCARLETT, HEADSET], 1)
             self.wait_for(lambda: len(self.logs("Captured")) == 2)
             self.pc.plugged.append(WEBCAM)  # The page gets the new list without a click on Refresh.
             self.wait_for(lambda: WEBCAM in str([d for ev, d in self.events if ev == "inputs"]), 1)
-            self.assertEqual(set(self.pc.used[1:]), {HEADSET})
+            self.assertEqual(set(self.pc.used[2:]), {HEADSET})
+
+    def test_the_wave_and_the_tempo_go_on_in_the_pause(self):
+        with mock.patch.object(vg, "LISTEN_INTERVAL_SEC", 10**6), mock.patch.object(self.eng.tempo, "add") as add:
+            self.start()
+            self.wait_for(lambda: self.pc.used == [SCARLETT] * 2)
+            add.reset_mock()
+            self.wait_for(lambda: add.call_count > 5)
+            self.assertEqual(self.signal(), "active")
+            self.pc.quiet.add(SCARLETT)
+            self.wait_for(lambda: self.signal() == "silent")
+            self.assertEqual(len(self.logs("Captured")), 1)  # Shazam is not asked more often for it.
+
+    def test_the_tempo_hears_samples_and_pauses_as_one(self):
+        """It needs 8 seconds, and both may be shorter than that."""
+        with mock.patch.object(self.eng.tempo, "forget") as forget:
+            self.start()
+            self.wait_for(lambda: len(self.logs("Captured")) == 3)
+            forget.assert_not_called()
+
+    def test_refresh_and_stop_work_in_the_pause(self):
+        with mock.patch.object(vg, "LISTEN_INTERVAL_SEC", 10**6):
+            self.start()
+            self.wait_for(lambda: self.pc.used == [SCARLETT] * 2)
+            starts = self.pc.starts
+            self.api.refresh_inputs()
+            self.assertEqual(self.pc.starts, starts + 1)
+            self.wait_for(lambda: len(self.logs("Captured")) == 2)
+            self.stop()
+
+    def test_an_input_that_fails_in_the_pause_is_tried_again_after_it(self):
+        self.start()
+        self.pc.broken.add(SCARLETT)
+        self.wait_for(lambda: self.signal() == "none" and self.logs("[!]"))
+        self.pc.broken.clear()
+        self.wait_for(lambda: self.signal() == "active")
+        self.assertEqual(len(self.logs("[!]")), 1)
 
     def test_refresh_works_while_listening(self):
         self.pc.block_sec = 0.2
@@ -637,7 +674,7 @@ class ListeningTests(InputCase):
         self.pc.broken.add(("MME", SCARLETT))
         with mock.patch.object(vg, "LISTEN_INTERVAL_SEC", 10**6):  # Without a reason, this pause does not end.
             self.start()
-        self.assertEqual(self.pc.through, ["DirectSound"])
+        self.assertEqual(set(self.pc.through), {"DirectSound"})
 
     def test_an_input_that_is_silent_one_way_is_opened_another_way(self):
         self.pc.mute.add(("MME", SCARLETT))
