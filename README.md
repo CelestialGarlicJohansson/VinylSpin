@@ -79,6 +79,7 @@ The same steps are in the app: click **Tutorial** at the top, then **Deep Cuts**
 
 ### Feedback & Support
 - Have questions, bug reports, or feature ideas? Feel free to DM **`garlicjohansson`** on Discord or open an issue on GitHub.
+- VinylSpin is free. If you enjoy it, you can [buy me a coffee](https://buymeacoffee.com/CelestialGarlic).
 
 ### About
 I build VinylSpin with help from various AI tools and test it on my own turntable. The app itself doesn't use AI.
